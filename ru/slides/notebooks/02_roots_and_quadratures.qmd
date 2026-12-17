@@ -1,0 +1,940 @@
+---
+title: "Корни и квадратуры — код к лекции 2"
+jupyter: python3
+---
+
+```{python}
+#| label: setup
+import re, html, timeit
+from functools import lru_cache
+
+import numpy as np
+import matplotlib.pyplot as plt
+from scipy import constants as C
+from scipy.special import lambertw
+from scipy.optimize import brentq
+from scipy.integrate import quad
+from IPython.display import HTML, display
+
+try:
+    plt.style.use(['science'])        # pip install SciencePlots
+except Exception:
+    pass
+plt.rcParams.update({
+    'text.usetex': True,
+    'text.latex.preamble': r'\usepackage[T2A]{fontenc}\usepackage[utf8]{inputenc}',
+    'font.family': 'serif',
+    'font.size': 32,
+    'legend.fontsize': 22,
+    'savefig.dpi': 500,
+    'axes.linewidth': 1.4,
+})
+# Если в LaTeX нет кириллицы (cm-super / T2A) — откатываемся на встроенный mathtext
+try:
+    _fig = plt.figure(); _fig.text(0.5, 0.5, r'проверка $x^2$'); _fig.canvas.draw()
+except Exception:
+    plt.rcParams.update({'text.usetex': False, 'mathtext.fontset': 'cm',
+                         'font.serif': ['DejaVu Serif']})
+finally:
+    plt.close('all')
+
+
+def _cell_html(c):
+    """Текст ячейки → HTML; формулы $...$ → <span class="math inline">, их отрисует MathJax."""
+    parts = re.split(r'\$([^$]+)\$', str(c))
+    return ''.join(f'<span class="math inline">\\({html.escape(p)}\\)</span>' if i % 2
+                   else html.escape(p) for i, p in enumerate(parts))
+
+def md_table(header, rows):
+    """Вывести таблицу. Именно HTML: вывод Markdown(...) Quarto не умеет встраивать через embed."""
+    th = ''.join(f'<th>{_cell_html(h)}</th>' for h in header)
+    trs = ''.join('<tr>' + ''.join(f'<td>{_cell_html(c)}</td>' for c in r) + '</tr>' for r in rows)
+    display(HTML(f'<table><thead><tr>{th}</tr></thead><tbody>{trs}</tbody></table>'))
+
+
+def time_us(fun, repeat=7):
+    """Время одного вызова fun() в микросекундах (лучшее из repeat серий)."""
+    t = timeit.Timer(fun)
+    number, _ = t.autorange()
+    return 1e6 * min(t.repeat(repeat, number)) / number
+
+
+hc_k = C.h * C.c / C.k                          # hc/k, м·К
+```
+
+```{python}
+#| label: wien-equation
+def f(x):                      # уравнение Вина в виде f(x) = 0
+    return x - 3*(1 - np.exp(-x))
+
+def fp(x):                     # f'(x) — нужна методу Ньютона
+    return 1 - 3*np.exp(-x)
+
+def g(x):                      # та же задача в виде x = g(x)
+    return 3*(1 - np.exp(-x))
+
+a, b = 1.0, 5.0
+print(f"f({a}) = {f(a):+.4f}   f({b}) = {f(b):+.4f}")   # знаки разные → корень внутри
+```
+
+```{python}
+#| label: planck-spectrum
+def u(x):
+    """Энергетический спектр x^3/(e^x - 1); при x = 0 — предел, равный 0."""
+    x = np.asarray(x, dtype=float)
+    with np.errstate(over='ignore'):            # e^x = inf при x > 709 — это нормально
+        return np.divide(x**3, np.expm1(x), out=np.zeros_like(x), where=(x != 0))
+
+def nph(x):
+    """Распределение числа фотонов x^2/(e^x - 1)."""
+    x = np.asarray(x, dtype=float)
+    with np.errstate(over='ignore'):
+        return np.divide(x**2, np.expm1(x), out=np.zeros_like(x), where=(x != 0))
+
+I_exact = np.pi**4 / 15                          # эталон для проверки
+print(f"u(0) = {u(0.0)},  u(1e-8) = {u(1e-8):.3e},  pi^4/15 = {I_exact:.12f}")
+```
+
+```{python}
+#| label: expm1-demo
+x = 1e-10
+print(f"np.exp(x) - 1 = {np.exp(x) - 1:.16e}")    # потеря точности при вычитании
+print(f"np.expm1(x)   = {np.expm1(x):.16e}")      # точно
+```
+
+```{python}
+#| label: fig-number
+#| fig-cap: "Распределение числа фотонов по частоте: $n(x)\\propto x^2/(e^x-1)$."
+x = np.linspace(0, 12, 400)
+fig, ax = plt.subplots(figsize=(8, 5))
+ax.plot(x, nph(x), lw=2)
+ax.set_xlim(0, 12); ax.set_ylim(bottom=0)
+ax.set_xlabel(r'$x=h\nu/kT$'); ax.set_ylabel(r'$n\propto x^2/(e^x-1)$')
+plt.show()
+```
+
+```{python}
+#| label: fig-energy
+#| fig-cap: "Энергетический спектр $u(x)\\propto x^3/(e^x-1)$. Площадь под кривой — полная энергия, пунктир — максимум $x^\\ast$."
+x = np.linspace(0, 12, 400); xpk = 2.8214393721
+fig, ax = plt.subplots(figsize=(8, 5))
+ax.fill_between(x, u(x), alpha=0.2)
+ax.plot(x, u(x), lw=2)
+ax.axvline(xpk, color='k', ls='--', lw=1.2)
+ax.annotate(r'$x^\ast$', (xpk, 0), xytext=(xpk + 0.3, 0.3))
+ax.set_xlim(0, 12); ax.set_ylim(bottom=0)
+ax.set_xlabel(r'$x=h\nu/kT$'); ax.set_ylabel(r'$u\propto x^3/(e^x-1)$')
+plt.show()
+```
+
+```{python}
+#| label: fig-wien-f
+#| fig-cap: "$f(x)=x-3(1-e^{-x})$: два корня — тривиальный $x=0$ и физический $x^\\ast\\approx2.82$. Отрезок $[1,5]$ содержит только второй."
+xx = np.linspace(-0.5, 6, 400)
+fig, ax = plt.subplots(figsize=(8, 5))
+ax.axhline(0, color='0.6', lw=1)
+ax.axvspan(1, 5, alpha=0.10, color='C0')
+ax.plot(xx, f(xx), lw=2)
+ax.plot([0, 2.8214393721], [0, 0], 'o', color='C3', ms=10)
+ax.annotate(r'$0$', (0, 0), xytext=(-0.35, 0.35))
+ax.annotate(r'$x^\ast$', (2.82, 0), xytext=(2.6, 0.35))
+ax.annotate(r'$f^\prime=0$', (np.log(3), f(np.log(3))), xytext=(1.3, -1.4))
+ax.plot([np.log(3)], [f(np.log(3))], 's', color='0.3')
+ax.set_xlim(-0.5, 6); ax.set_ylim(-1.6, 2.2)
+ax.set_xlabel(r'$x$'); ax.set_ylabel(r'$f(x)$')
+plt.show()
+```
+
+```{python}
+#| label: code-bisection
+def bisection(f, a, b, tol=1e-12, maxiter=200):
+    """Корень f на [a, b]; нужно, чтобы f(a) и f(b) имели разные знаки."""
+    fa, fb = f(a), f(b)
+    if np.sign(fa) == np.sign(fb):
+        raise ValueError("на концах нет смены знака")
+    for n in range(1, maxiter + 1):
+        c = a + 0.5*(b - a)                  # середина отрезка
+        fc = f(c)
+        if np.sign(fc) == np.sign(fa):
+            a, fa = c, fc                    # корень в [c, b]
+        else:
+            b = c                            # корень в [a, c]
+        if 0.5*(b - a) < tol*(1 + abs(c)) or fc == 0:
+            return a + 0.5*(b - a), n
+    raise RuntimeError("не сошлось за maxiter шагов")
+```
+
+```{python}
+#| label: fig-bisection
+#| fig-cap: "Бисекция: $f(a)<0$, $f(c)>0$ — корень в левой половине $[a,c]$, правую выбрасываем."
+a_, b_ = 1.0, 5.0; c_ = 0.5*(a_ + b_)
+xx = np.linspace(0, 6, 400)
+fig, ax = plt.subplots(figsize=(8, 5))
+ax.axhline(0, color='0.6', lw=1)
+ax.plot(xx, f(xx), lw=2)
+ax.axvspan(a_, c_, alpha=0.12, color='C0')
+for p, lab in [(a_, r'$a$'), (c_, r'$c$'), (b_, r'$b$')]:
+    ax.plot([p, p], [0, f(p)], ':', color='0.6', lw=1); ax.plot([p], [f(p)], 'o')
+    ax.annotate(lab, (p, 0), xytext=(p - 0.1, -0.5) if f(p) > 0 else (p - 0.1, 0.25))
+ax.set_xlim(0, 6); ax.set_xlabel(r'$x$'); ax.set_ylabel(r'$f(x)$')
+plt.show()
+```
+
+```{python}
+#| label: code-fixed-point
+def fixed_point(g, x0, tol=1e-12, maxiter=500):
+    """Простая итерация x ← g(x). Сходится, если |g'(x*)| < 1."""
+    x = x0
+    for n in range(1, maxiter + 1):
+        x_new = g(x)
+        if abs(x_new - x) < tol*(1 + abs(x_new)):
+            return x_new, n
+        x = x_new
+    raise RuntimeError("не сошлось за maxiter шагов")
+```
+
+```{python}
+#| label: fig-fixed-point
+#| fig-cap: "Простая итерация («лесенка»): из $x_n$ поднимаемся к кривой $g$, затем по горизонтали к прямой $y=x$ — это $x_{n+1}$."
+xs = [0.4]
+for _ in range(6):
+    xs.append(g(xs[-1]))
+xx = np.linspace(0, 4, 400)
+fig, ax = plt.subplots(figsize=(8, 5))
+ax.plot(xx, xx, color='0.5', lw=1.2, label=r'$y=x$')
+ax.plot(xx, g(xx), lw=2, label=r'$y=g(x)$')
+ax.plot([xs[0], xs[0]], [0, xs[1]], color='C3', lw=1.2)
+for i in range(len(xs) - 1):
+    ax.plot([xs[i], xs[i + 1]], [xs[i + 1], xs[i + 1]], color='C3', lw=1.2)
+    ax.plot([xs[i + 1], xs[i + 1]], [xs[i + 1], g(xs[i + 1])], color='C3', lw=1.2)
+ax.annotate(r'$x_0$', (xs[0], 0), xytext=(xs[0] - 0.05, 0.15))
+ax.set_xlim(0, 4); ax.set_ylim(0, 3.5)
+ax.set_xlabel(r'$x$'); ax.legend(loc='lower right')
+plt.show()
+```
+
+```{python}
+#| label: code-newton
+def newton(f, fp, x0, tol=1e-12, maxiter=50):
+    """Метод Ньютона: x ← x − f(x)/f'(x)."""
+    x = x0
+    for n in range(1, maxiter + 1):
+        d = fp(x)
+        if d == 0:
+            raise ZeroDivisionError(f"f'(x) = 0 при x = {x}")
+        step = f(x) / d
+        x = x - step
+        if abs(step) < tol*(1 + abs(x)):
+            return x, n
+    raise RuntimeError("не сошлось за maxiter шагов")
+```
+
+```{python}
+#| label: fig-newton
+#| fig-cap: "Ньютон: касательная в $x_n$ пересекает ось в $x_{n+1}$."
+x0 = 5.0; x1 = x0 - f(x0)/fp(x0)
+xx = np.linspace(0, 6, 400)
+fig, ax = plt.subplots(figsize=(8, 5))
+ax.axhline(0, color='0.6', lw=1)
+ax.plot(xx, f(xx), lw=2)
+ax.plot([x0, x1], [f(x0), 0], color='C3', lw=1.5)
+ax.plot([x0, x0], [0, f(x0)], ':', color='0.6', lw=1)
+ax.plot([x0], [f(x0)], 'o'); ax.plot([x1], [0], 'o')
+ax.annotate(r'$x_n$', (x0, 0), xytext=(x0 - 0.1, -0.5))
+ax.annotate(r'$x_{n+1}$', (x1, 0), xytext=(x1 - 0.3, 0.4))
+ax.set_xlim(0, 6); ax.set_xlabel(r'$x$'); ax.set_ylabel(r'$f(x)$')
+plt.show()
+```
+
+```{python}
+#| label: fig-newton-fail
+#| fig-cap: "Плохой старт $x_0=1$: рядом $f'(\\ln 3)=0$, касательная почти горизонтальна и уводит в $x_1\\approx-7.6$. Дальше Ньютон сходится — но к тривиальному корню $x=0$."
+x0 = 1.0; x1 = x0 - f(x0)/fp(x0)
+xx = np.linspace(-9, 6, 800)
+fig, ax = plt.subplots(figsize=(8, 5))
+ax.axhline(0, color='0.6', lw=1)
+ax.plot(xx, f(xx), lw=2)
+ax.plot([x0, x1], [f(x0), 0], color='C3', lw=1.5)
+ax.plot([x0], [f(x0)], 'o', color='C3'); ax.plot([x1], [0], 'o', color='C3')
+ax.plot([0, 2.8214393721], [0, 0], 's', color='0.3')
+ax.annotate(r'$x_0$', (x0, f(x0)), xytext=(x0 + 0.2, f(x0) - 0.7))
+ax.annotate(r'$x_1$', (x1, 0), xytext=(x1 - 0.2, 0.4))
+ax.annotate(r'$x^\ast$', (2.82, 0), xytext=(2.6, 0.4))
+ax.set_xlim(-9, 6); ax.set_ylim(-3, 4)
+ax.set_xlabel(r'$x$'); ax.set_ylabel(r'$f(x)$')
+plt.show()
+```
+
+```{python}
+#| label: code-secant
+def secant(f, x0, x1, tol=1e-12, maxiter=50):
+    """Секущие: f' заменена наклоном прямой через две последние точки."""
+    f0, f1 = f(x0), f(x1)
+    for n in range(1, maxiter + 1):
+        if f1 == f0:
+            raise ZeroDivisionError("f(x_n) = f(x_{n-1}): секущая горизонтальна")
+        step = f1*(x1 - x0) / (f1 - f0)
+        x0, f0, x1 = x1, f1, x1 - step
+        if abs(step) < tol*(1 + abs(x1)):
+            return x1, n
+        f1 = f(x1)                          # единственный новый вызов f за шаг
+    raise RuntimeError("не сошлось за maxiter шагов")
+```
+
+```{python}
+#| label: fig-secant
+#| fig-cap: "Секущие: прямая через две последние точки пересекает ось в $x_{n+1}$."
+x0, x1 = 1.0, 5.0
+x2 = x1 - f(x1)*(x1 - x0)/(f(x1) - f(x0))
+xx = np.linspace(0, 6, 400)
+fig, ax = plt.subplots(figsize=(8, 5))
+ax.axhline(0, color='0.6', lw=1)
+ax.plot(xx, f(xx), lw=2)
+ax.plot([x0, x1], [f(x0), f(x1)], color='C3', lw=1.5)
+ax.plot([x1, x2], [f(x1), 0], color='C3', lw=1.5, ls='--')
+for p, y, lab in [(x0, f(x0), r'$x_{n-1}$'), (x1, f(x1), r'$x_n$'), (x2, 0, r'$x_{n+1}$')]:
+    ax.plot([p], [y], 'o'); ax.annotate(lab, (p, 0), xytext=(p - 0.2, -0.6) if y >= 0 else (p - 0.2, 0.3))
+ax.set_xlim(0, 6); ax.set_xlabel(r'$x$'); ax.set_ylabel(r'$f(x)$')
+plt.show()
+```
+
+```{python}
+#| label: counted
+class Counted:
+    """Обёртка над функцией: считает вызовы и запоминает аргументы."""
+    def __init__(self, func):
+        self.func, self.args = func, []
+    def __call__(self, x):
+        self.args.append(x)
+        return self.func(x)
+    @property
+    def calls(self):
+        return len(self.args)
+```
+
+```{python}
+#| label: roots-run
+x_ref = 3 + lambertw(-3*np.exp(-3)).real        # эталон через функцию Ламберта W
+
+methods = {
+    "бисекция":         lambda F, G, D: bisection(F, 1.0, 5.0),
+    "простая итерация": lambda F, G, D: fixed_point(G, 5.0),
+    "Ньютон":           lambda F, G, D: newton(F, D, 5.0),
+    "секущие":          lambda F, G, D: secant(F, 1.0, 5.0),
+}
+rows = []
+for name, run in methods.items():
+    F, G, D = Counted(f), Counted(g), Counted(fp)
+    x, n = run(F, G, D)
+    rows.append([name, f"{x:.15f}", n, F.calls + G.calls + D.calls, f"{abs(x - x_ref):.1e}"])
+md_table(["метод", "найденный корень", "итераций", "вызовов $f,g,f'$", "$\\lvert x-x^\\ast\\rvert$"], rows)
+```
+
+```{python}
+#| label: fig-roots-conv
+#| fig-cap: "Ошибка $|x_n-x^\\ast|$ от номера итерации (логарифмическая шкала). Наклон прямой — линейная сходимость; «обрыв вниз» — сверхлинейная."
+def hist_bisection(a, b, n):
+    out, fa = [], f(a)
+    for _ in range(n):
+        c = 0.5*(a + b); out.append(c)
+        if np.sign(f(c)) == np.sign(fa): a, fa = c, f(c)
+        else: b = c
+    return out
+
+def hist_fixed(x, n):
+    out = []
+    for _ in range(n): x = g(x); out.append(x)
+    return out
+
+def hist_newton(x, n):
+    out = []
+    for _ in range(n): x = x - f(x)/fp(x); out.append(x)
+    return out
+
+def hist_secant(x0, x1, n):
+    out = []
+    for _ in range(n):
+        if f(x1) == f(x0): break
+        x0, x1 = x1, x1 - f(x1)*(x1 - x0)/(f(x1) - f(x0)); out.append(x1)
+    return out
+
+fig, ax = plt.subplots(figsize=(8, 5))
+for xs_, lab, mk in [(hist_bisection(1.0, 5.0, 45), r'бисекция', 'o'),
+                     (hist_fixed(5.0, 25), r'простая итерация', 's'),
+                     (hist_newton(5.0, 6), r'Ньютон', '^'),
+                     (hist_secant(1.0, 5.0, 8), r'секущие', 'D')]:
+    err = np.maximum(np.abs(np.array(xs_) - x_ref), 1e-17)
+    ax.semilogy(np.arange(1, len(err) + 1), err, marker=mk, ms=6, lw=1.5, label=lab)
+ax.axhline(np.finfo(float).eps*x_ref, color='0.5', ls=':', lw=1)
+ax.set_xlim(0, 46); ax.set_ylim(1e-17, 10)
+ax.set_xlabel(r'итерация $n$'); ax.set_ylabel(r'$|x_n-x^\ast|$')
+ax.legend(loc='upper right')
+plt.show()
+```
+
+```{python}
+#| label: newton-table
+x, e_prev, rows = 5.0, abs(5.0 - x_ref), []
+for n in range(1, 6):
+    x = x - f(x)/fp(x)
+    e = abs(x - x_ref)
+    ratio = f"{e/e_prev**2:.4f}" if e > 0 else "—"
+    digits = f"{-np.log10(e):.1f}" if e > 0 else "все"
+    rows.append([n, f"{x:.16f}", f"{e:.2e}", ratio, digits])
+    e_prev = e
+md_table(["$n$", "$x_n$", "$e_n=\\lvert x_n-x^\\ast\\rvert$", "$e_n/e_{n-1}^2$", "верных знаков"], rows)
+print(f"теория: C = f''/(2f') в x* = {(3 - x_ref)/(2*(x_ref - 2)):.4f}")
+```
+
+```{python}
+#| label: roots-timing
+tol = 1e-12
+runs = [
+    ("бисекция",         lambda: bisection(f, 1.0, 5.0, tol)),
+    ("простая итерация", lambda: fixed_point(g, 5.0, tol)),
+    ("Ньютон",           lambda: newton(f, fp, 5.0, tol)),
+    ("секущие",          lambda: secant(f, 1.0, 5.0, tol)),
+    ("scipy brentq",     lambda: brentq(f, 1.0, 5.0, xtol=tol)),
+]
+calls = {}
+for name in ["бисекция", "простая итерация", "Ньютон", "секущие"]:
+    F, G, D = Counted(f), Counted(g), Counted(fp)
+    methods[name](F, G, D)
+    calls[name] = F.calls + G.calls + D.calls
+calls["scipy brentq"] = brentq(f, 1.0, 5.0, xtol=tol, full_output=True)[1].function_calls
+
+t_call = time_us(lambda: f(2.0))              # цена одного вызова f
+rows = []
+for name, run in runs:
+    t = time_us(run)
+    rows.append([name, calls[name], f"{t:.1f}", f"{calls[name]*t_call:.1f}"])
+md_table(["метод", "вызовов функции", "время, мкс", "из них на вызовы (оценка), мкс"], rows)
+print(f"один вызов f(x): {t_call:.2f} мкс")
+```
+
+```{python}
+#| label: roots-scipy
+from scipy.optimize import brentq, root_scalar
+
+xr = brentq(f, 1.0, 5.0, xtol=1e-12)                    # отрезок обязателен
+sol = root_scalar(f, fprime=fp, x0=5.0, method='newton')  # тот же Ньютон
+print(f"brentq:  {xr:.15f}")
+print(f"newton:  {sol.root:.15f}  итераций: {sol.iterations}")
+```
+
+```{python}
+#| label: wien-constants
+x3, _ = newton(f, fp, 5.0)                                   # максимум по частоте
+x5, _ = newton(lambda x: x - 5*(1 - np.exp(-x)),             # максимум по длине волны
+               lambda x: 1 - 5*np.exp(-x), 5.0)
+print(f"x3 = {x3:.12f}   (u_nu: x^3/(e^x-1))")
+print(f"x5 = {x5:.12f}   (u_lambda: x^5/(e^x-1))")
+print(f"nu_max / T  = k x3 / h  = {C.k*x3/C.h:.6e} Гц/К")
+print(f"lambda_max T = hc/(k x5) = {hc_k/x5:.6e} м·К   CODATA: {C.Wien:.6e}")
+T = 5772                                                     # Солнце
+print(f"Солнце: пик u_nu на lambda = {1e9*hc_k/(x3*T):.0f} нм,"
+      f" пик u_lambda на lambda = {1e9*hc_k/(x5*T):.0f} нм")
+```
+
+```{python}
+#| label: tail-estimate
+for L in (20, 30, 40, 50):
+    tail = np.exp(-L) * (L**3 + 3*L**2 + 6*L + 6)            # ≈ ∫_L^∞ x^3/(e^x-1) dx
+    print(f"L = {L}:  хвост ≈ {tail:.1e},  относительно = {tail/I_exact:.1e}")
+```
+
+```{python}
+#| label: band-setup
+def band(T, lam_min=380e-9, lam_max=750e-9):
+    """Видимый диапазон длин волн → отрезок по x = hc/(lambda kT)."""
+    return hc_k/(lam_max*T), hc_k/(lam_min*T)
+
+def tail_int(X, K=60):
+    """Точно: ∫_X^∞ x^3/(e^x-1) dx = Σ_k e^{-kX}(X³/k + 3X²/k² + 6X/k³ + 6/k⁴), X ≳ 1."""
+    k = np.arange(1, K + 1)
+    return np.sum(np.exp(-k*X) * (X**3/k + 3*X**2/k**2 + 6*X/k**3 + 6/k**4))
+
+xa, xb = band(5772)                           # Солнце: отрезок с «обычным» поведением на концах
+I_band = tail_int(xa) - tail_int(xb)          # эталон, посчитанный точно (ряд)
+print(f"видимая полоса Солнца: x от {xa:.4f} до {xb:.4f},  интеграл = {I_band:.15f}")
+```
+
+```{python}
+#| label: fig-band
+#| fig-cap: "Тестовый интеграл — доля излучения в видимом (380–750 нм), $x=hc/\\lambda kT$. У Солнца ($T=5772$ К) полоса на максимуме, у лампы ($2700$ К) — на хвосте. На концах полосы $u$ ведёт себя «обычно», поэтому на ней видны учебные порядки."
+xx = np.linspace(0, 16, 500)
+fig, ax = plt.subplots(figsize=(8, 5))
+ax.plot(xx, u(xx), lw=2, color='k')
+for T, col, lab in [(5772, 'C1', r'Солнце'), (2700, 'C3', r'лампа')]:
+    x1_, x2_ = band(T); m = (xx >= x1_) & (xx <= x2_)
+    ax.fill_between(xx[m], u(xx[m]), alpha=0.35, color=col, label=lab)
+ax.set_xlim(0, 16); ax.set_ylim(bottom=0)
+ax.set_xlabel(r'$x=hc/\lambda kT$'); ax.set_ylabel(r'$u(x)$'); ax.legend()
+plt.show()
+```
+
+```{python}
+#| label: code-midpoint-trapezoid
+def midpoint(f, a, b, N):
+    h = (b - a) / N
+    x = a + h*(np.arange(N) + 0.5)           # центры N ячеек
+    return h * np.sum(f(x))
+
+def trapezoid(f, a, b, N):
+    x = np.linspace(a, b, N + 1)             # N+1 узел с шагом h
+    y = f(x)
+    h = (b - a) / N
+    return h * (0.5*y[0] + np.sum(y[1:-1]) + 0.5*y[-1])
+```
+
+```{python}
+#| label: err-fig-helper
+def error_vs_h(rule, order, Ns, color, label, xb_=xb, xa_=xa, I_ref=I_band):
+    """График ошибки метода в ЛИНЕЙНЫХ осях + подгонка E = C·h^order."""
+    Ns = np.asarray(Ns)
+    hs = (xb_ - xa_) / Ns
+    err = np.array([abs(rule(u, xa_, xb_, int(N)) - I_ref) for N in Ns])
+    C_fit = np.sum(err*hs**order) / np.sum(hs**(2*order))      # МНК для E = C h^order
+    hh = np.linspace(0, hs.max()*1.05, 200)
+    fig, ax = plt.subplots(figsize=(8, 5))
+    ax.plot(hh, C_fit*hh**order, '--', color='0.3', lw=1.5,
+            label=rf'$C\,h^{{{order}}}$')
+    ax.plot(hs, err, 'o', ms=10, color=color, label=label)
+    ax.set_xlim(0, hh.max()); ax.set_ylim(bottom=0)
+    ax.set_xlabel(r'шаг $h$'); ax.set_ylabel(r'ошибка $|Q_h-I|$')
+    ax.legend(loc='upper left')
+    return fig, C_fit
+```
+
+```{python}
+#| label: fig-rectangles
+#| fig-cap: "Прямоугольники (середина): высота столбика — значение $f$ в центре ячейки."
+xx = np.linspace(0, 8, 400); N = 6
+edges = np.linspace(0, 8, N + 1); mid = 0.5*(edges[:-1] + edges[1:])
+fig, ax = plt.subplots(figsize=(8, 5))
+ax.bar(mid, u(mid), width=np.diff(edges), alpha=0.25, edgecolor='k')
+ax.plot(mid, u(mid), 'o', color='C0')
+ax.plot(xx, u(xx), lw=2)
+ax.set_xlim(0, 8); ax.set_ylim(bottom=0)
+ax.set_xlabel(r'$x$'); ax.set_ylabel(r'$u(x)$')
+plt.show()
+```
+
+```{python}
+#| label: fig-err-midpoint
+#| fig-cap: "Середина на видимой полосе: ошибка от $h$ в линейных осях ложится на параболу $Ch^2$. Это и есть «порядок 2» на глаз."
+error_vs_h(midpoint, 2, np.arange(3, 17), 'C0', r'середина'); plt.show()
+```
+
+```{python}
+#| label: fig-trapezoid
+#| fig-cap: "Трапеции: между соседними узлами функция заменена отрезком прямой."
+xx = np.linspace(0, 8, 400); N = 6; xe = np.linspace(0, 8, N + 1)
+fig, ax = plt.subplots(figsize=(8, 5))
+ax.fill_between(xe, u(xe), alpha=0.2, color='C1')
+ax.vlines(xe, 0, u(xe), color='C1', lw=1)
+ax.plot(xe, u(xe), 'o-', color='C1', lw=1.5)
+ax.plot(xx, u(xx), lw=2)
+ax.set_xlim(0, 8); ax.set_ylim(bottom=0)
+ax.set_xlabel(r'$x$'); ax.set_ylabel(r'$u(x)$')
+plt.show()
+```
+
+```{python}
+#| label: fig-err-trapezoid
+#| fig-cap: "Трапеции на видимой полосе: тоже парабола $Ch^2$, но коэффициент вдвое больше, чем у середины (и ошибка другого знака)."
+error_vs_h(trapezoid, 2, np.arange(3, 17), 'C1', r'трапеции'); plt.show()
+```
+
+```{python}
+#| label: code-simpson
+def simpson(f, a, b, N):
+    if N % 2:
+        raise ValueError("N должно быть чётным")
+    x = np.linspace(a, b, N + 1)
+    y = f(x)
+    h = (b - a) / N
+    return h/3 * (y[0] + 4*np.sum(y[1:-1:2]) + 2*np.sum(y[2:-1:2]) + y[-1])
+#                       нечётные узлы ↑           ↑ чётные внутренние
+```
+
+```{python}
+#| label: fig-simpson
+#| fig-cap: "Симпсон: через каждую тройку узлов $x_{2k},x_{2k+1},x_{2k+2}$ проведена парабола."
+xx = np.linspace(0, 8, 400); N = 6; xe = np.linspace(0, 8, N + 1); ye = u(xe)
+fig, ax = plt.subplots(figsize=(8, 5))
+ax.plot(xx, u(xx), lw=2)
+for i in range(0, N, 2):
+    cf = np.polyfit(xe[i:i + 3], ye[i:i + 3], 2)
+    xf = np.linspace(xe[i], xe[i + 2], 50)
+    ax.plot(xf, np.polyval(cf, xf), color='C1', lw=1.5)
+    ax.fill_between(xf, np.polyval(cf, xf), alpha=0.2, color='C1')
+    ax.axvline(xe[i + 2], color='0.7', lw=0.8, ls=':')
+ax.plot(xe, ye, 'o', color='C1')
+ax.set_xlim(0, 8); ax.set_ylim(bottom=0)
+ax.set_xlabel(r'$x$'); ax.set_ylabel(r'$u(x)$')
+plt.show()
+```
+
+```{python}
+#| label: fig-err-simpson
+#| fig-cap: "Симпсон на видимой полосе: ошибка от $h$ в линейных осях уже НЕ парабола — она ложится на $Ch^4$ (гораздо быстрее прижимается к нулю)."
+error_vs_h(simpson, 4, np.arange(2, 17, 2), 'C2', r'Симпсон'); plt.show()
+```
+
+```{python}
+#| label: fig-legendre
+#| fig-cap: "Многочлены Лежандра $P_1,\\dots,P_5$. Узлы Гаусса для $n=5$ — корни $P_5$ (точки); они сгущаются к краям."
+from numpy.polynomial import legendre as leg
+tt = np.linspace(-1, 1, 400)
+fig, ax = plt.subplots(figsize=(8, 5))
+for n in range(1, 6):
+    ax.plot(tt, leg.Legendre.basis(n)(tt), lw=2 if n == 5 else 1.2,
+            label=rf'$P_{n}$', color=f'C{n-1}', alpha=1 if n == 5 else 0.6)
+r5 = leg.leggauss(5)[0]
+ax.plot(r5, 0*r5, 'o', color='k', ms=9, zorder=5)
+ax.axhline(0, color='0.6', lw=1)
+ax.set_xlim(-1, 1); ax.set_ylim(-1.05, 1.05)
+ax.set_xlabel(r'$t$'); ax.legend(ncol=5, loc='lower center', fontsize=18)
+plt.show()
+```
+
+```{python}
+#| label: code-gauss
+@lru_cache(maxsize=None)                      # узлы и веса считаем один раз на каждое n
+def leggauss_cached(n):
+    return np.polynomial.legendre.leggauss(n)
+
+def gauss_legendre(f, a, b, n):
+    t, w = leggauss_cached(n)                 # узлы и веса на [-1, 1]
+    x = 0.5*(b - a)*t + 0.5*(a + b)           # перенос на [a, b]
+    return 0.5*(b - a) * np.sum(w * f(x))
+```
+
+```{python}
+#| label: fig-gauss
+#| fig-cap: "Гаусс, $n=5$: столбик стоит в узле $x_i$, его ширина — вес $\\tfrac{b-a}{2}w_i$. Площадь столбиков и есть $\\sum w_i f(x_i)$; узлы неравномерны и сгущаются к краям."
+A, B, n = 0.0, 12.0, 5
+t, w = np.polynomial.legendre.leggauss(n)
+xn, wn = 0.5*(B - A)*t + 0.5*(A + B), 0.5*(B - A)*w
+xx = np.linspace(A, B, 400)
+fig, ax = plt.subplots(figsize=(8, 5))
+ax.bar(xn, u(xn), width=wn, alpha=0.25, color='C1', edgecolor='k')
+ax.plot(xx, u(xx), lw=2)
+ax.plot(xn, u(xn), 'o', color='C1', ms=9)
+ax.set_xlim(A, B); ax.set_ylim(bottom=0)
+ax.set_xlabel(r'$x$'); ax.set_ylabel(r'$u(x)$')
+plt.show()
+```
+
+```{python}
+#| label: fig-err-gauss
+#| fig-cap: "Гаусс на видимой полосе: ошибка от числа узлов $n$ в ПОЛУлогарифмических осях — прямая. Прямая на такой шкале означает экспоненциальное падение $|E|\\sim\\rho^{-n}$: несколько узлов дают машинную точность."
+ns = np.arange(2, 13)
+err = [abs(gauss_legendre(u, xa, xb, int(n)) - I_band) for n in ns]
+fig, ax = plt.subplots(figsize=(8, 5))
+ax.semilogy(ns, np.maximum(err, 1e-17), 'o-', ms=9, color='C3')
+ax.axhline(np.finfo(float).eps, color='0.5', ls=':', lw=1)
+ax.set_xlim(ns[0], ns[-1]); ax.set_ylim(1e-17, 1)
+ax.set_xlabel(r'число узлов $n$'); ax.set_ylabel(r'ошибка $|Q-I|$')
+plt.show()
+```
+
+```{python}
+#| label: quad-results
+L = 40.0
+rules = [("середина", midpoint), ("трапеции", trapezoid), ("Симпсон", simpson)]
+rows = []
+for name, rule in rules:
+    rows.append([name] + [f"{abs(rule(u, 0, L, N) - I_exact):.1e}" for N in (16, 64, 256)])
+rows.append(["Гаусс ($n$ узлов)"] +
+            [f"{abs(gauss_legendre(u, 0, L, n) - I_exact):.1e}" for n in (16, 32, 64)])
+md_table(["метод", "$N=16$ / $n=16$", "$N=64$ / $n=32$", "$N=256$ / $n=64$"], rows)
+print(f"эталон pi^4/15 = {I_exact:.15f}")
+print(f"Гаусс n=32:      {gauss_legendre(u, 0, L, 32):.15f}")
+```
+
+```{python}
+#| label: laguerre
+@lru_cache(maxsize=None)
+def laggauss_cached(n):
+    return np.polynomial.laguerre.laggauss(n)
+
+def gauss_laguerre(phi, n):
+    """∫_0^∞ e^{-x} φ(x) dx ≈ Σ w_i φ(x_i)."""
+    x, w = laggauss_cached(n)
+    return np.sum(w * phi(x))
+
+phi = lambda x: x**3 / (-np.expm1(-x))       # u(x) = e^{-x} φ(x)
+for n in (5, 10, 15, 20):
+    print(f"n = {n:2d}:  ошибка = {abs(gauss_laguerre(phi, n) - I_exact):.1e}")
+```
+
+```{python}
+#| label: conv-helpers
+def conv_data(a, b, I_ref, Ns=2**np.arange(1, 13), ns=np.arange(2, 41)):
+    """Ошибки методов в зависимости от числа вызовов функции."""
+    d = {}
+    d['середина'] = (Ns,     [abs(midpoint(u, a, b, N) - I_ref) for N in Ns])
+    d['трапеции'] = (Ns + 1, [abs(trapezoid(u, a, b, N) - I_ref) for N in Ns])
+    d['Симпсон']  = (Ns + 1, [abs(simpson(u, a, b, N) - I_ref) for N in Ns])
+    d['Гаусс']    = (ns,     [abs(gauss_legendre(u, a, b, n) - I_ref) for n in ns])
+    return d
+
+def conv_plot(d, ref_slopes=(2, 4), anchor=(10, 1e-2)):
+    fig, ax = plt.subplots(figsize=(8, 5))
+    for (name, (Nev, err)), mk in zip(d.items(), 'os^D'):
+        ax.loglog(Nev, np.maximum(err, 1e-17), marker=mk, ms=5, lw=1.5, label=name)
+    NN = np.array([anchor[0], 3000.0])
+    for p in ref_slopes:
+        ax.loglog(NN, anchor[1]*(NN/NN[0])**(-p), 'k:', lw=1)
+        ax.annotate(rf'$N^{{-{p}}}$', (NN[1], anchor[1]*(NN[1]/NN[0])**(-p)), xytext=(5, 0),
+                    textcoords='offset points', fontsize=20)
+    ax.set_ylim(1e-17, 10); ax.set_xlim(1.5, 1e4)
+    ax.set_xlabel(r'число вызовов $f$'); ax.set_ylabel(r'$|Q-I|$')
+    ax.legend(loc='lower left', fontsize=18)
+    return fig
+```
+
+```{python}
+#| label: fig-conv-band
+#| fig-cap: "Видимая полоса Солнца: ошибка от числа вызовов (лог-лог). Наклон $-2$ у середины и трапеций, $-4$ у Симпсона; Гаусс падает экспоненциально и упирается в машинную точность."
+conv_plot(conv_data(xa, xb, I_band), anchor=(10, 1e-3)); plt.show()
+```
+
+```{python}
+#| label: fig-conv-stefan
+#| fig-cap: "Интеграл Стефана на $[0,40]$: трапеции и середина сходятся как $N^{-4}$, а не $N^{-2}$; Симпсон не лучше трапеций. Гаусс упирается в $3\\cdot10^{-13}$ — это обрезанный хвост $\\int_{40}^\\infty$."
+conv_plot(conv_data(0.0, 40.0, I_exact), anchor=(10, 1e1)); plt.show()
+```
+
+```{python}
+#| label: fig-trap-parabola
+#| fig-cap: "Трапеции на видимой полосе, крупные шаги: ошибка от $h$ в линейных осях. Точки ложатся на параболу $Ch^2$."
+Ns_big = np.arange(4, 17)
+hs = (xb - xa) / Ns_big
+errs = np.array([abs(trapezoid(u, xa, xb, N) - I_band) for N in Ns_big])
+C_fit = np.sum(errs*hs**2) / np.sum(hs**4)            # МНК для e = C h^2
+hh = np.linspace(0, hs.max()*1.05, 200)
+fig, ax = plt.subplots(figsize=(8, 5))
+ax.plot(hh, C_fit*hh**2, 'k--', lw=1.5, label=r'$Ch^2$')
+ax.plot(hs, errs, 'o', ms=9, color='C1', label=r'$|T_h-I|$')
+ax.set_xlim(0, hh.max()); ax.set_ylim(bottom=0)
+ax.set_xlabel(r'$h$'); ax.set_ylabel(r'ошибка'); ax.legend(loc='upper left')
+plt.show()
+```
+
+```{python}
+#| label: trap-needed-N
+tol = 1e-10                                            # нужная абсолютная точность
+print(f"C из подгонки по крупным шагам: {C_fit:.3e}")
+h_need = np.sqrt(tol / C_fit)                          # C h^2 = tol
+N_need = int(np.ceil((xb - xa) / h_need))
+err = abs(trapezoid(u, xa, xb, N_need) - I_band)
+print(f"нужно h = {h_need:.2e}  →  N = {N_need}")
+print(f"проверка: при N = {N_need} ошибка = {err:.2e}")
+```
+
+```{python}
+#| label: richardson
+T = {N: trapezoid(u, xa, xb, N) for N in (16, 32, 64)}
+p_obs = np.log2((T[16] - T[32]) / (T[32] - T[64]))     # наблюдаемый порядок
+E_est = (T[64] - T[32]) / (2**2 - 1)                    # оценка ошибки T_64 (Рунге, p = 2)
+I_rich = T[64] + E_est                                  # Ричардсон
+print(f"наблюдаемый порядок p = {p_obs:.3f}")
+print(f"ошибка T_64: оценка {E_est:+.3e},  истинная {I_band - T[64]:+.3e}")
+print(f"Ричардсон:  {I_rich:.15f}   ошибка {abs(I_rich - I_band):.1e}")
+print(f"Симпсон 64: {simpson(u, xa, xb, 64):.15f}   (то же самое)")
+```
+
+```{python}
+#| label: observed-order-stefan
+for name, rule in [("трапеции", trapezoid), ("середина", midpoint), ("Симпсон", simpson)]:
+    Q = [rule(u, 0.0, 40.0, N) for N in (64, 128, 256)]
+    p = np.log2((Q[0] - Q[1]) / (Q[1] - Q[2]))
+    print(f"{name:9s}: наблюдаемый порядок p = {p:.3f}")
+```
+
+```{python}
+#| label: min-N
+def min_N(rule, a, b, I_ref, rtol, step=1):
+    """Наименьшее N (кратное step), при котором |Q_N − I| < rtol·|I|."""
+    ok = lambda N: abs(rule(u, a, b, N) - I_ref) < rtol*abs(I_ref)
+    N = step
+    while not ok(N):
+        N *= 2
+    lo, hi = N // 2, N                       # дальше — бисекция по N
+    while hi - lo > step:
+        mid = (lo + hi)//2 // step * step
+        if mid <= lo:
+            break
+        lo, hi = (lo, mid) if ok(mid) else (mid, hi)
+    return hi
+```
+
+```{python}
+#| label: cost-table
+def cost_table(a, b, I_ref, rtol=1e-10, extra=()):
+    t_u = time_us(lambda: u(np.linspace(a, b, 1000))) / 1000     # цена одного u(x) в векторе
+    rows = []
+    cases = [("середина",  midpoint,       1, lambda N: N),
+             ("трапеции",  trapezoid,      1, lambda N: N + 1),
+             ("Симпсон",   simpson,        2, lambda N: N + 1),
+             ("Гаусс",     gauss_legendre, 1, lambda n: n)]
+    for name, rule, step, ncalls in cases:
+        N = min_N(rule, a, b, I_ref, rtol, step)
+        err = abs(rule(u, a, b, N) - I_ref) / abs(I_ref)
+        t = time_us(lambda: rule(u, a, b, N))
+        rows.append([name, ncalls(N), f"{err:.1e}", f"{t:.1f}", f"{ncalls(N)*1e-3:.3g}"])
+    for name, run, ncalls in extra:
+        err = abs(run() - I_ref) / abs(I_ref)
+        rows.append([name, ncalls, f"{err:.1e}", f"{time_us(run):.1f}", f"{ncalls*1e-3:.3g}"])
+    md_table(["метод", "вызовов $u$", "отн. ошибка", "время, мкс",
+              "время, с, если $u$ стоит 1 мс"], rows)
+```
+
+```{python}
+#| label: quad-timing-stefan
+n_lag = min_N(lambda _f, _a, _b, n: gauss_laguerre(phi, n), 0, 0, I_exact, 1e-10)
+r = quad(u, 0, np.inf, epsrel=1e-10, full_output=1)
+cost_table(0.0, 40.0, I_exact, extra=[
+    ("Гаусс–Лагерр на $[0,\\infty)$", lambda: gauss_laguerre(phi, n_lag), n_lag),
+    ("scipy quad на $[0,\\infty)$", lambda: quad(u, 0, np.inf, epsrel=1e-10)[0], r[2]['neval']),
+])
+```
+
+```{python}
+#| label: quad-timing-band
+r = quad(u, xa, xb, epsrel=1e-10, full_output=1)
+cost_table(xa, xb, I_band, extra=[
+    ("scipy quad", lambda: quad(u, xa, xb, epsrel=1e-10)[0], r[2]['neval']),
+])
+```
+
+```{python}
+#| label: quad-scipy
+from scipy import integrate
+
+val, err_est = integrate.quad(u, 0, np.inf)    # адаптивный Гаусс–Кронрод, бесконечный предел — можно
+print(f"quad:        {val:.15f}  (оценка ошибки {err_est:.1e})")
+
+x = np.linspace(0, 40, 2001); y = u(x)          # если есть только таблица значений
+print(f"trapezoid:   {integrate.trapezoid(y, x=x):.15f}")
+print(f"simpson:     {integrate.simpson(y, x=x):.15f}")
+print(f"pi^4/15:     {np.pi**4/15:.15f}")
+```
+
+```{python}
+#| label: stefan-constant
+I_num = gauss_legendre(u, 0.0, 40.0, 40)                 # численный интеграл
+sigma = 2*np.pi*C.k**4 / (C.h**3 * C.c**2) * I_num       # σ = 2π k⁴/(h³c²) · I
+print(f"интеграл:     {I_num:.12f}   (pi^4/15 = {I_exact:.12f})")
+print(f"sigma:        {sigma:.10e} Вт/(м²·К⁴)")
+print(f"CODATA sigma: {C.Stefan_Boltzmann:.10e} Вт/(м²·К⁴)")
+```
+
+```{python}
+#| label: visible-fraction
+for name, T in [("Солнце", 5772), ("лампа накаливания", 2700)]:
+    x1, x2 = band(T)
+    F = gauss_legendre(u, x1, x2, 10) / I_exact           # доля мощности в видимом
+    print(f"{name:18s} T = {T} К:  x ∈ [{x1:.2f}, {x2:.2f}],  доля видимого = {100*F:.1f} %")
+```
+
+<!-- ============================ ЧАСТЬ 2: МАЯТНИК ============================ -->
+
+```{python}
+#| label: pendulum-setup
+from scipy.special import ellipk
+
+def period_factor(theta0):
+    """T / (4 sqrt(l/g)) = ∫_0^{theta0} dθ / sqrt(2(cosθ − cosθ0)). Точно: K(sin(θ0/2))."""
+    return ellipk(np.sin(theta0/2)**2)        # полный эллиптический интеграл 1-го рода
+
+for deg in (10, 90, 150, 179):
+    th0 = np.deg2rad(deg)
+    ratio = period_factor(th0) / (np.pi/2)    # во сколько раз период больше малоамплитудного
+    print(f"θ0 = {deg:3d}°:  T/T_0 = {ratio:.5f}")
+```
+
+```{python}
+#| label: fig-pendulum-integrand
+#| fig-cap: "Подынтегральная функция периода при $\\theta_0=150^\\circ$: на правом конце $\\theta\\to\\theta_0$ она обращается в бесконечность как $1/\\sqrt{\\theta_0-\\theta}$ (особенность интегрируемая — площадь конечна)."
+th0 = np.deg2rad(150)
+th = np.linspace(0, th0*0.999, 400)
+integrand = 1/np.sqrt(2*(np.cos(th) - np.cos(th0)))
+fig, ax = plt.subplots(figsize=(8, 5))
+ax.plot(th, integrand, lw=2)
+ax.axvline(th0, color='0.5', ls='--', lw=1.2)
+ax.annotate(r'$\theta_0$', (th0, 0), xytext=(th0 - 0.18, 1.0))
+ax.set_xlim(0, th0*1.05); ax.set_ylim(0, 6)
+ax.set_xlabel(r'$\theta$'); ax.set_ylabel(r'$1/\sqrt{2(\cos\theta-\cos\theta_0)}$')
+plt.show()
+```
+
+```{python}
+#| label: pendulum-naive
+def pendulum_naive(theta0, N):
+    """Середина прямоугольников: узлы в центрах ячеек, бесконечный конец не попадает в сетку.
+    Но особенность 1/sqrt рядом остаётся — посмотрим, как это бьёт по порядку."""
+    return midpoint(lambda th: 1/np.sqrt(2*(np.cos(th) - np.cos(theta0))), 0.0, theta0, N)
+
+th0 = np.deg2rad(150)
+I_ref = period_factor(th0)                     # точный эталон
+print(f"эталон K = {I_ref:.12f}")
+prev = None
+for N in (10, 100, 1000, 10000, 100000, 1000000):
+    err = abs(pendulum_naive(th0, N) - I_ref)
+    rate = "" if prev is None else f"   в {prev/err:.1f} раза меньше при ×10 точек"
+    print(f"N = {N:7d}:  ошибка = {err:.2e}{rate}")
+    prev = err
+```
+
+```{python}
+#| label: pendulum-substitution
+def pendulum_smooth(theta0, n):
+    """Замена sin(θ/2) = sin(θ0/2)·sinψ убирает особенность; ψ ∈ [0, π/2]."""
+    k = np.sin(theta0/2)
+    t, w = leggauss_cached(n)                  # Гаусс на [0, π/2]
+    psi = 0.25*np.pi*(t + 1)
+    jac = 0.25*np.pi
+    return jac * np.sum(w / np.sqrt(1 - k**2*np.sin(psi)**2))
+
+for n in (2, 4, 6, 8, 10):
+    err = abs(pendulum_smooth(th0, n) - I_ref)
+    print(f"n = {n:2d} узлов:  ошибка = {err:.2e}")
+```
+
+```{python}
+#| label: fig-pendulum-conv
+#| fig-cap: "Сходимость периода при $\\theta_0=150^\\circ$ (лог-лог, ось снизу — число вызовов). Середина в лоб ползёт как $N^{-1/2}$ — особенность $1/\\sqrt{}$ на конце убивает порядок. После замены переменной особенности нет, и Гаусс сходится экспоненциально: 10 узлов против миллиона."
+Ns = 2**np.arange(3, 21)
+err_naive = [abs(pendulum_naive(th0, int(N)) - I_ref) for N in Ns]
+ns = np.arange(2, 13)
+err_smooth = [abs(pendulum_smooth(th0, int(n)) - I_ref) for n in ns]
+fig, ax = plt.subplots(figsize=(8, 5))
+ax.loglog(Ns, np.maximum(err_naive, 1e-17), 'o-', ms=6, color='C3', label=r'середина в лоб')
+ax.loglog(ns, np.maximum(err_smooth, 1e-17), 's-', ms=7, color='C0', label=r'Гаусс после замены')
+NN = np.array([8.0, 1e5])
+ax.loglog(NN, 0.3*(NN/NN[0])**(-0.5), 'k:', lw=1)
+ax.annotate(r'$N^{-1/2}$', (NN[1], 0.3*(NN[1]/NN[0])**(-0.5)), xytext=(5, 0),
+            textcoords='offset points', fontsize=20)
+ax.set_xlim(1.5, 1e6); ax.set_ylim(1e-17, 1)
+ax.set_xlabel(r'число вызовов функции'); ax.set_ylabel(r'ошибка периода')
+ax.legend(loc='lower left', fontsize=18)
+plt.show()
+```
+
+```{python}
+#| label: fig-pendulum-period
+#| fig-cap: "Период маятника в зависимости от амплитуды (замена + Гаусс, 12 узлов). При малых $\\theta_0$ — знакомое $T_0$; к $180^\\circ$ период уходит в бесконечность (маятник замирает в верхней точке)."
+th0s = np.deg2rad(np.linspace(1, 179, 300))
+ratio = np.array([pendulum_smooth(t, 12) for t in th0s]) / (np.pi/2)
+fig, ax = plt.subplots(figsize=(8, 5))
+ax.plot(np.rad2deg(th0s), ratio, lw=2)
+ax.axhline(1, color='0.6', ls=':', lw=1)
+ax.annotate(r'$T_0$ (малые колебания)', (10, 1.03), fontsize=20)
+ax.set_xlim(0, 180); ax.set_ylim(0.9, 4)
+ax.set_xlabel(r'амплитуда $\theta_0$, градусы'); ax.set_ylabel(r'$T/T_0$')
+plt.show()
+```

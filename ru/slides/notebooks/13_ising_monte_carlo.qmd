@@ -1,0 +1,1363 @@
+---
+title: "Монте-Карло в статистической физике. Модель Изинга — код к лекции 13"
+lang: ru
+jupyter: python3
+---
+
+<!-- ru/slides/notebooks/13_ising_monte_carlo.qmd. Выполнять сверху вниз. -->
+
+## Одна решётка, две температуры
+
+Скопируем один случайный квадрат из спинов и проследим, как меняются обе
+копии. Сначала подготовим алгоритм, которым получены все кадры лекции.
+Затем проверим его полным перебором и перейдём к измерениям.
+
+Нужны NumPy, Matplotlib, Numba и IPython в ядре Python 3. Для сборки
+из каталога `ru/slides` выполните `quarto render 13_ising_monte_carlo.qmd`.
+Вычисления самодостаточны. Внешних данных, изображений и серверов для
+демонстрации нет. Дольше всего работает серия по температурам.
+
+```{python}
+#| label: setup
+import base64
+import html
+import re
+from time import perf_counter
+from concurrent.futures import ThreadPoolExecutor
+
+import numpy as np
+import matplotlib.pyplot as plt
+from matplotlib.colors import ListedColormap
+from matplotlib.patches import Rectangle, FancyArrowPatch, Circle
+from matplotlib.ticker import FixedLocator, NullFormatter
+from numba import njit
+from IPython.display import HTML, display
+
+plt.rcParams.update({
+    'text.usetex': False, 'mathtext.fontset': 'cm',
+    'font.family': 'serif', 'font.serif': ['DejaVu Serif'],
+    'font.size': 22, 'axes.labelsize': 25, 'legend.fontsize': 18,
+    'xtick.labelsize': 19, 'ytick.labelsize': 19,
+    'axes.linewidth': 1.3, 'lines.linewidth': 2.7,
+    'xtick.direction': 'in', 'ytick.direction': 'in',
+    'xtick.major.size': 6, 'ytick.major.size': 6,
+    'axes.unicode_minus': True, 'figure.dpi': 130, 'savefig.dpi': 240,
+    'legend.frameon': False, 'legend.handlelength': 1.5,
+    'legend.borderaxespad': .35, 'legend.labelspacing': .30,
+})
+purple, gold = '#593591', '#ffcf73'  # +1, −1
+blue, red, green, grey, ink = '#206bac', '#bf3c2b', '#00836d', '#6b7280', '#20242a'
+palette = ListedColormap([gold, purple])
+Tc = 2/np.log(1 + np.sqrt(2))
+cold, hot = 1.8, 4.0
+
+def num(x, n=3):
+    return f'{x:.{n}f}'.replace('-', '−').replace('.', ',')
+
+def _cell(value):
+    parts = re.split(r'\$([^$]+)\$', str(value))
+    return ''.join(f'<span class="math inline">\\({html.escape(p)}\\)</span>'
+                   if i % 2 else html.escape(p) for i, p in enumerate(parts))
+
+def md_table(head, rows):
+    th = ''.join(f'<th>{_cell(h)}</th>' for h in head)
+    tr = ''.join('<tr>' + ''.join(f'<td>{_cell(c)}</td>' for c in row)
+                 + '</tr>' for row in rows)
+    display(HTML(f'<table><thead><tr>{th}</tr></thead><tbody>{tr}</tbody></table>'))
+
+def panel(xlabel='', ylabel='', size=(8.5, 5.5)):
+    fig, ax = plt.subplots(figsize=size)
+    ax.set(xlabel=xlabel, ylabel=ylabel)
+    return fig, ax
+
+def picture(ax, s, title=''):
+    ax.imshow(s, cmap=palette, vmin=-1, vmax=1, interpolation='nearest')
+    ax.set(xticks=[], yticks=[])
+    if title:
+        ax.set_title(title, fontsize=22, pad=9)
+    for edge in ax.spines.values():
+        edge.set_visible(False)
+
+def tc_line(ax):
+    ax.axvline(Tc, color=grey, lw=1.7, ls=':', zorder=0)
+```
+
+## Алгоритм Метрополиса
+
+Дальше $T$ означает $k_{\rm B}T_{\rm физ}/J$, поле $h$ — энергию поля
+для одного спина в единицах $J$. В цепях $h=0$. Решётка периодическая,
+$L\geqslant3$. Код считает каждую связь один раз, с соседом справа и снизу.
+Полная энергия $E$ и полный момент $M$ целые. Строчными $e=E/N$ и $m=M/N$
+обозначаем соответствующие величины на один узел, $N=L^2$.
+
+```{python}
+#| label: initial-state
+def initial(L, seed, start='random'):
+    if L < 3:
+        raise ValueError('Нужно L ≥ 3.')
+    if start == 'random':
+        rng = np.random.default_rng(seed)
+        return rng.choice(np.array([-1, 1], dtype=np.int8), size=(L, L))
+    if start in ('plus', 'minus'):
+        return np.full((L, L), 1 if start == 'plus' else -1, dtype=np.int8)
+    raise ValueError('Допустимые старты: random, plus, minus.')
+
+def energy(s):
+    return -int(np.sum(s * (np.roll(s, -1, 0) + np.roll(s, -1, 1))))
+```
+
+Узел выбираем равновероятно с возвращением. При его перевороте меняются
+лишь четыре связи. Приращения считаем со **старым** значением спина.
+За один проход делаем $N$ попыток. Для отклонённого предложения
+приращения обеих величин нулевые.
+
+```{python}
+#| label: sweep-code
+@njit
+def sweep(s, T):
+    L = len(s)
+    dE = dM = 0
+    for _ in range(s.size):
+        i, j = divmod(np.random.randint(s.size), L)
+        q = (s[i-1, j] + s[(i+1) % L, j]
+             + s[i, j-1] + s[i, (j+1) % L])
+        delta = 2 * int(s[i, j]) * int(q)
+        if delta <= 0 or np.random.random() < np.exp(-delta/T):
+            dE += delta
+            dM -= 2 * int(s[i, j])
+            s[i, j] *= -1
+    return dE, dM
+```
+
+Стартовая конфигурация имеет номер 0. Храним два числа после каждого
+прохода и только запрошенные снимки. Генератор Numba инициализируем
+**внутри** компилируемой функции. Для старта и ходов используем разные
+потоки случайных чисел. Каждый независимый запуск получает свою пару.
+
+```{python}
+#| label: evolve
+@njit(nogil=True)
+def evolve(s, T, n, seed, E, M, frames):
+    np.random.seed(seed)
+    e, m = np.empty(n+1), np.empty(n+1)
+    photos = np.empty((len(frames), len(s), len(s)), np.int8)
+    k = 0
+    for t in range(n+1):
+        if t > 0:
+            dE, dM = sweep(s, T)
+            E, M = E + dE, M + dM
+        e[t], m[t] = E/s.size, M/s.size
+        if k < len(frames) and t == frames[k]:
+            photos[k] = s
+            k += 1
+    return e, m, photos
+
+def run(L, T, n, seed, start='random', frames=(), s0=None):
+    if not (np.isfinite(T) and T > 0 and n >= 0 and L >= 3):
+        raise ValueError('Проверьте T, n и L.')
+    frames = np.asarray(frames, dtype=np.int64)
+    if len(frames) and (frames[0] < 0 or frames[-1] > n or np.any(np.diff(frames) <= 0)):
+        raise ValueError('Номера кадров должны возрастать от 0 до n.')
+    a, b = np.random.SeedSequence(seed).generate_state(2)
+    s = initial(L, a, start) if s0 is None else np.array(s0, dtype=np.int8, copy=True)
+    assert s.shape == (L, L) and np.all(abs(s) == 1)
+    e, m, photos = evolve(s, float(T), int(n), int(b), energy(s), int(s.sum()), frames)
+    assert np.isclose(e[-1]*s.size, energy(s)) and np.isclose(m[-1]*s.size, s.sum())
+    return e, m, photos
+```
+
+## Кадры первых двух расчётов
+
+Обе копии начинают с массива `s0`. В демонстрации используется одна
+реализация при каждой температуре. Начальные значения генераторов выбраны
+для наглядности и не участвуют в оценке средних. В кадре один пиксель
+отвечает одному спину. Цвета одинаковы на всех рисунках.
+
+```{python}
+#| label: two-runs
+side = 48
+s0 = initial(side, 13)
+times = np.arange(0, 601, 4)
+film = [run(side, T, times[-1], 15, s0=s0, frames=times) for T in (cold, hot)]
+assert np.array_equal(film[0][2][0], film[1][2][0])
+```
+
+На слайде данные хранятся по одному биту на спин. Кнопка запускает
+просмотр вычисленных кадров. Ползунок меняет номер кадра сразу у двух
+решёток. В среде без JavaScript используйте следующий рисунок.
+
+```{python}
+#| label: opening
+def show_runs(film, times):
+    grid = np.stack([result[2] for result in film], axis=1)
+    packed = np.packbits(grid > 0)
+    bits = base64.b64encode(packed.tobytes()).decode('ascii')
+    box = """
+<div class="ising-pair" style="text-align:center;max-width:950px;margin:auto">
+  <div style="display:flex;justify-content:space-evenly;gap:14px">
+    <div><div style="margin-bottom:7px">T = 1,8</div>
+      <canvas aria-label="Холодная решётка" style="display:block;width:324px;height:324px;image-rendering:pixelated"></canvas></div>
+    <div><div style="margin-bottom:7px">T = 4,0</div>
+      <canvas aria-label="Горячая решётка" style="display:block;width:324px;height:324px;image-rendering:pixelated"></canvas></div>
+  </div>
+  <div style="display:flex;align-items:center;justify-content:center;gap:14px;margin-top:18px;font-size:23px">
+    <button type="button" style="background:@plus;color:white;border:0;border-radius:6px;padding:8px 13px;font:inherit;width:161px;cursor:pointer">Запустить</button>
+    <button type="button" style="background:white;color:@plus;border:1px solid @plus;border-radius:6px;padding:7px 12px;font:inherit;cursor:pointer">Сначала</button>
+    <input type="range" min="0" value="0" step="1" aria-label="Номер кадра" style="width:39%;accent-color:@plus">
+    <output style="min-width:147px;text-align:left">Проход 0</output>
+  </div>
+</div>
+<script>
+(() => {
+  const box = document.currentScript.previousElementSibling;
+  const [play, reset] = box.querySelectorAll('button'), slider = box.querySelector('input');
+  const times = @times, raw = atob('@bits'), L = @side;
+  const panels = Array.from(box.querySelectorAll('canvas'), c => {
+    c.width = c.height = L;
+    return c.getContext('2d');
+  });
+  let timer = null;
+  slider.max = times.length - 1;
+  function show(k) {
+    slider.value = k;
+    box.querySelector('output').textContent = 'Проход ' + times[k];
+    panels.forEach((g, col) => {
+      g.fillStyle = '@minus'; g.fillRect(0, 0, L, L);
+      g.fillStyle = '@plus';
+      for (let p = 0; p < L*L; p++) {
+        const bit = (2*k + col)*L*L + p;
+        if (raw.charCodeAt(bit >> 3) & (128 >> (bit & 7)))
+          g.fillRect(p % L, Math.floor(p/L), 1, 1);
+      }
+    });
+  }
+  function stop() {
+    clearInterval(timer); timer = null;
+    play.textContent = +slider.value === times.length-1 ? 'Повторить' : 'Запустить';
+  }
+  slider.oninput = () => {show(+slider.value); stop();};
+  reset.onclick = () => {show(0); stop();};
+  play.onclick = () => {
+    if (timer !== null) {stop(); return;}
+    if (+slider.value === times.length-1) show(0);
+    play.textContent = 'Пауза';
+    timer = setInterval(() => {
+      const slide = box.closest('section.slide');
+      if (slide && !slide.classList.contains('present')) {stop(); return;}
+      show(+slider.value+1);
+      if (+slider.value === times.length-1) stop();
+    }, 85);
+  };
+  show(0);
+})();
+</script>"""
+    display(HTML(box.replace('@bits', bits).replace('@times', str(times.tolist()))
+                .replace('@side', str(grid.shape[-1])).replace('@plus', purple)
+                .replace('@minus', gold)))
+
+show_runs(film, times)
+```
+
+```{python}
+#| label: fig-frames
+#| fig-cap: 'Сверху температура 1,8, снизу 4,0. Обе копии стартовали с одной расстановки спинов.'
+fig, axes = plt.subplots(2, 5, figsize=(14.5, 6.05),
+                         gridspec_kw={'wspace': .075, 'hspace': .07})
+for row, (T, (_, m, states)) in enumerate(zip((cold, hot), film)):
+    for col, t in enumerate([0, 12, 100, 300, 600]):
+        ax = axes[row, col]
+        picture(ax, states[np.searchsorted(times, t)], str(t) if row == 0 else '')
+    axes[row, 0].set_ylabel('T = '+num(T, 1), labelpad=13, fontsize=21)
+plt.show()
+```
+
+```{python}
+#| label: fig-starts
+#| fig-cap: 'Три запуска при одной температуре. Вертикальная линия отмечает момент снимков.'
+trials = {k: run(side, cold, 1200, k, s0=s0, frames=[600]) for k in [15, 13, 16]}
+fig = plt.figure(figsize=(12.7, 5.2))
+gs = fig.add_gridspec(2, 3, width_ratios=[3.1, 1, 1], wspace=.23, hspace=.23)
+ax = fig.add_subplot(gs[:, 0])
+for (k, (_, m, _)), c in zip(trials.items(), [purple, '#bc6600', green]):
+    ax.plot(m, color=c, lw=1.6, label=f'seed = {k}')
+ax.axvline(600, color=grey, ls=':', lw=1.8)
+ax.set(xlabel='Номер прохода', ylabel='$m$', ylim=(-1.08, 1.08), xlim=(0, 1200),
+       xticks=[0, 300, 600, 900, 1200], yticks=[-1, 0, 1])
+for k, (i, j) in zip([15, 13, 16], [(0, 1), (0, 2), (1, 1)]):
+    subplot = fig.add_subplot(gs[i, j])
+    picture(subplot, trials[k][2][0])
+    subplot.set_xlabel(f'seed = {k}', fontsize=16, labelpad=2)
+fig.add_subplot(gs[1, 2]).axis('off')
+fig.axes[-1].text(.5, .5, 'После 600\nпроходов', ha='center', va='center', fontsize=18)
+plt.show()
+```
+
+## Энергия, вероятность и один шаг
+
+Для схем знаки нанесены прямо на цветные клетки. На большом поле
+одинаковые цвета могут образовать области со сложной границей.
+
+```{python}
+#| label: draw-spin
+def tile(ax, x, y, spin, emphasis=False, size=.9, label=True):
+    color = purple if spin == 1 else gold
+    ax.add_patch(Rectangle((x-size/2, y-size/2), size, size, facecolor=color,
+                           edgecolor=ink if emphasis else 'none', lw=2.8))
+    if label:
+        ax.text(x, y, '+' if spin == 1 else '−', va='center', ha='center',
+                color='white' if spin==1 else ink, fontsize=30, fontweight='bold')
+
+def diagram(ax, xlim, ylim):
+    ax.set(xlim=xlim, ylim=ylim, aspect='equal')
+    ax.axis('off')
+```
+
+```{python}
+#| label: fig-bonds
+#| fig-cap: 'У параллельной пары энергия ниже на 2J.'
+fig, ax = plt.subplots(figsize=(7.1, 4.65))
+diagram(ax, (-.7, 4.4), (-.8, 2.15))
+for y, sign in ((1.45, 1), (0, -1)):
+    ax.plot([0, 1.65], [y, y], color=ink, zorder=-1, lw=3)
+    tile(ax, 0, y, 1)
+    tile(ax, 1.65, y, sign)
+    ax.text(2.6, y, '$-J$' if sign==1 else '$+J$', va='center', fontsize=34)
+plt.show()
+```
+
+```{python}
+#| label: fig-periodic
+#| fig-cap: 'Зелёные стрелки ведут через границы.'
+fig, ax = plt.subplots(figsize=(6, 5.55))
+diagram(ax, (-1.75, 5.0), (-1.82, 5.0))
+for i in range(5):
+    for j in range(5):
+        focus = i == j == 0
+        adjacent = (i, j) in [(0,1), (0,4), (1,0), (4,0)]
+        c = purple if focus else (gold if adjacent else '#e7e8ec')
+        ax.add_patch(Rectangle((i-.47, j-.47), .94, .94, fc=c))
+        if focus or adjacent:
+            ax.text(i,j, '$i$' if focus else '$j$', color='white' if focus else ink,
+                    va='center', ha='center', fontsize=26)
+for a, b, rad in [((-.48,0),(-.48,4),-.49), ((0,-.48),(4,-.48),.49)]:
+    ax.add_patch(FancyArrowPatch(a,b,connectionstyle=f'arc3,rad={rad}',
+                                 arrowstyle='<->',mutation_scale=23,color=green,lw=2.6))
+plt.show()
+```
+
+```{python}
+#| label: fig-boundaries
+#| fig-cap: 'Число спинов каждого знака одинаково. Число разноимённых пар различно.'
+L0 = 8
+stripe = np.ones((L0, L0), np.int8)
+stripe[:, :4] = -1
+checker = 1 - 2*(np.indices((L0, L0)).sum(axis=0) % 2)
+fig, axes = plt.subplots(1, 2, figsize=(7.6, 4.05), gridspec_kw={'wspace': .17})
+for ax, state in zip(axes, [stripe, checker]):
+    broken = (energy(state)+2*state.size)//2
+    picture(ax, state, f'$E={energy(state)}$')
+    ax.set_xlabel(rf'$b={broken}$', fontsize=17)
+plt.show()
+```
+
+Для маленькой решётки построим сразу весь ансамбль. Читаем биты
+чисел от $0$ до $2^{L^2}-1$ как знаки спинов. Из показателей экспонент
+вычитаем общий максимум, чтобы веса были не больше единицы.
+Эта нормировка сокращается в отношении.
+
+```{python}
+#| label: enumeration
+def all_states(L):
+    if L not in (3, 4):
+        raise ValueError('Перебор предусмотрен для L=3 и 4.')
+    index = np.arange(2**(L*L))[:, None]
+    signs = 2*((index >> np.arange(L*L)) & 1)-1
+    s = signs.reshape(-1, L, L)
+    E = -(s*(np.roll(s, 1, axis=1)+np.roll(s, 1, axis=2))).sum(axis=(1, 2))
+    M = s.sum(axis=(1, 2))
+    return E, M
+
+def gibbs(E, M, T, h=0.):
+    logw = -(E-h*M)/T
+    w = np.exp(logw-logw.max())
+    return w/w.sum()
+
+E3, M3 = all_states(3)
+levels, degeneracy = np.unique(E3, return_counts=True)
+
+def level_prob(T):
+    p = gibbs(E3, M3, T)
+    return np.array([p[E3 == v].sum() for v in levels])
+```
+
+```{python}
+#| label: fig-ensemble
+#| fig-cap: 'Полный перебор 512 расстановок на квадрате 3 × 3. Сложены вероятности состояний с одинаковой энергией.'
+fig, ax = panel('$E$', 'Вероятность', (9, 5.5))
+for dx, T, c in [(-.72, cold, blue), (.72, hot, red)]:
+    ax.bar(levels+dx, level_prob(T), 1.38, color=c, label='T = '+num(T,1))
+ax.set(xticks=levels, xlim=(-21,9), ylim=(0,1.02))
+ax.legend(loc='upper right')
+plt.show()
+```
+
+```{python}
+#| label: fig-local
+#| fig-cap: 'У центра три соседа того же знака и один противоположного. После переворота роли меняются.'
+fig, ax = plt.subplots(figsize=(9.2, 4.8))
+diagram(ax, (-1.65, 6.35), (-2.32, 1.65))
+for x, center in [(0, 1), (4.7, -1)]:
+    for dx, dy, sign in [(0,1,1),(1,0,1),(0,-1,-1),(-1,0,1)]:
+        tile(ax, x+dx, dy, sign)
+    tile(ax, x, 0, center, emphasis=True)
+    ax.text(x, -1.96, '$-2$' if center == 1 else '$+2$', ha='center', va='center',
+            fontsize=26)
+ax.annotate('', (3.15,0), (1.55,0), arrowprops={'arrowstyle':'->','lw':2.8,'color':ink})
+ax.text(2.35,.43, r'$\Delta E=4$', fontsize=22, ha='center')
+plt.show()
+```
+
+```{python}
+#| label: fig-accept
+#| fig-cap: 'Точки показывают пять возможных изменений энергии. При росте температуры чаще принимаются энергетически невыгодные ходы.'
+fig, ax = panel(r'$\Delta E$', r'$A(\Delta E)$')
+grid = np.linspace(-9, 9, 361)
+for T, c in [(cold, blue), (hot, red)]:
+    ax.plot(grid,np.exp(-np.maximum(grid,0)/T),color=c,label='T = '+num(T,1))
+    steps = np.arange(-8,9,4)
+    ax.scatter(steps,np.exp(-np.maximum(steps,0)/T),color=c,s=85,zorder=3)
+ax.set(xlim=(-9,9),ylim=(-.06,1.08),xticks=steps,yticks=[0,.25,.5,.75,1])
+ax.legend(loc='lower left')
+plt.show()
+```
+
+```{python}
+#| label: fig-refusals
+#| fig-cap: 'Верхний ряд учитывает все попытки. Внизу оставлены только принятые переходы.'
+fig, ax = plt.subplots(figsize=(12.7, 3.4))
+diagram(ax, (-3.4, 10.65), (-.7, 2.1))
+for y, word, path in [(1.4,'все шаги','AAAABAAABAA'), (0,'смены','ABABA')]:
+    ax.text(-.8, y, word, ha='right', va='center', fontsize=19)
+    for k, letter in enumerate(path):
+        sign = 1 if letter == 'A' else -1
+        tile(ax, k, y, sign, label=False)
+        ax.text(k, y, letter, color='white' if sign==1 else ink, ha='center', va='center')
+plt.show()
+```
+
+## Намагниченность и аналитический эталон
+
+При $h=0$ каждому состоянию с моментом $M$ соответствует состояние с
+моментом $-M$ и тем же весом. Гистограмму на малой решётке можно
+получить точно, включая крайне редкие конфигурации.
+
+```{python}
+#| label: fig-symmetry
+#| fig-cap: 'Точная вероятность каждого значения m для квадрата 4 × 4 в нулевом поле.'
+E4, M4 = all_states(4)
+fig, ax = panel('$m$', 'Вероятность', (8.5, 5.35))
+mi = np.unique(M4)
+for d, T, c in [(-.026, cold, blue), (.026, hot, red)]:
+    prob = gibbs(E4, M4, T)
+    pm = np.array([prob[M4==v].sum() for v in mi])
+    ax.bar(mi/16+d, pm, width=.049, color=c, label='T = '+num(T,1))
+ax.set(xlim=(-1.12,1.12), xticks=[-1,-.5,0,.5,1], ylim=(0,.43))
+ax.legend(loc='upper center')
+plt.show()
+```
+
+```{python}
+#| label: exact-magnetization
+def m_infinite(T):
+    T = np.asarray(T, float)
+    if np.any(T < 0):
+        raise ValueError('Нужны неотрицательные температуры.')
+    value = np.zeros_like(T)
+    value[T == 0] = 1.
+    mask = (T > 0) & (T < Tc)
+    # 1/sinh(2/T) = 2z/(1-z²), z=exp(-2/T). Устойчиво в холодной области.
+    z = np.exp(-2/T[mask])
+    value[mask] = np.maximum(0., 1-(2*z/(1-z*z))**4)**(1/8)
+    return value
+
+def theory(ax, left=1.4, right=4.05):
+    # У перехода сетка сгущается с холодной стороны.
+    t = np.r_[Tc-(Tc-left)*np.geomspace(1,1.e-14,1600), Tc, right]
+    ax.plot(t,m_infinite(t),ls='--',color=ink,lw=2.25,label=r'$L\to\infty$',zorder=1)
+    tc_line(ax)
+
+print(f'Tc = {Tc:.9f}, m∞(1.8) = {float(m_infinite(cold)):.6f}')
+```
+
+```{python}
+#| label: fig-exact
+#| fig-cap: 'Спонтанная намагниченность непрерывно обращается в нуль при критической температуре.'
+fig, ax = panel('$T$', r'$m_\infty$', (8.4,5.6))
+theory(ax,.4,4.2)
+ax.scatter([cold,hot],m_infinite([cold,hot]),s=130,color=[blue,red],zorder=5)
+ax.text(Tc+.07,.75,r'$T_c$',color=grey,fontsize=25)
+ax.set(xlim=(.4,4.2),ylim=(-.06,1.06), xticks=[1,1.8,3,4],yticks=[0,.5,1])
+plt.show()
+```
+
+## Проверка и стоимость расчёта
+
+На решётке $3\times3$ можно независимо вычислить все потоки
+$p_i P_{ij}$. Для каждой конфигурации переберём все девять предложений.
+Вероятность отклонения — остаток до единицы в строке. Проверим
+стационарность распределения Гиббса и изменение энергии в одном узле.
+
+```{python}
+#| label: balance-test
+def test_balance(T):
+    p = gibbs(E3, M3, T)
+    k = np.arange(len(p))
+    P = np.zeros((len(p), len(p)))
+    for i in range(9):
+        new = k ^ (1 << i)  # поменять ровно один бит
+        P[k, new] = np.exp(-np.maximum(E3[new]-E3, 0)/T)/9
+    P[k,k] = 1-P.sum(axis=1)
+    flow = p[:,None]*P
+    assert P.min() >= -1e-14 and np.allclose(P.sum(axis=1), 1)
+    assert np.max(abs(flow-flow.T)) < 1e-14
+    assert np.max(abs(p@P-p)) < 1e-14
+    return np.max(abs(p@P-p))
+
+for temperature in (cold, Tc, hot):
+    print(f'T = {temperature:.4f}, невязка = {test_balance(temperature):.2e}')
+test_s = initial(9, 780)
+for i, j in np.ndindex(test_s.shape):
+    flipped = test_s.copy()
+    flipped[i, j] *= -1
+    nn = sum(test_s[x % 9,y % 9] for x,y in [(i+1,j),(i-1,j),(i,j-1),(i,j+1)])
+    assert energy(flipped)-energy(test_s) == 2*test_s[i,j]*nn
+```
+
+Проверим расчёт на той же конечной решётке. Статистическую ошибку
+среднего оцениваем по 12 независимым цепочкам. Так можно отделить
+статистическую ошибку от разницы между конечной и бесконечной системами.
+
+```{python}
+#| label: small-test
+def sem(z, axis=0):
+    return np.std(z, axis=axis, ddof=1)/np.sqrt(z.shape[axis])
+
+def small_trial(k):
+    e, m, _ = run(3, Tc, 20200, 5010+k)
+    return np.array([e[201:].mean(), abs(m[201:]).mean(), (m[201:]**2).mean()])
+
+p3 = gibbs(E3, M3, Tc)
+tiny_exact = np.array([p3@E3/9, p3@abs(M3)/9, p3@(M3**2)/81])
+tiny_runs = np.array([small_trial(k) for k in range(12)])
+tiny_mean, tiny_err = tiny_runs.mean(0), sem(tiny_runs)
+assert np.all(abs(tiny_mean-tiny_exact) < 6*tiny_err)
+```
+
+```{python}
+#| label: tiny-table
+names = [r'$\langle e\rangle$', r'$\langle |m|\rangle$', r'$\langle m^2\rangle$']
+md_table(['Величина', 'Перебор', 'Метрополис', 'Разность'],
+         [[name,num(ex,4),num(est,4)+' ± '+num(err,4),num(est-ex,4)]
+          for name,ex,est,err in zip(names,tiny_exact,tiny_mean,tiny_err)])
+```
+
+Время зависит от машины. Сравним с исходной функцией Python, доступной
+как `sweep.py_func`. В обеих версиях один и тот же вложенный цикл,
+случайные узлы выбираются с возвращением. Первый вызов уже скомпилировал
+функцию, его в измерения не включаем. Возьмём медиану пяти повторов.
+
+```{python}
+#| label: benchmark
+@njit
+def reset_compiled(seed):
+    np.random.seed(seed)
+
+def benchmark(step, count=60):
+    times_ms = []
+    for k in range(5):
+        s = initial(24, 8080)
+        np.random.seed(946+k)
+        reset_compiled(946+k)
+        begin = perf_counter()
+        for _ in range(count):
+            step(s, 2.3)
+        times_ms.append((perf_counter()-begin)*1000)
+    return np.median(times_ms), s
+
+python_ms, py_end = benchmark(sweep.py_func)
+numba_ms, jit_end = benchmark(sweep)
+assert np.array_equal(py_end, jit_end)
+```
+
+```{python}
+#| label: speed-table
+md_table(['Реализация', '60 проходов, мс', 'Ускорение'],
+         [['Python', num(python_ms,2), '1'],
+          ['Numba', num(numba_ms,2), num(python_ms/numba_ms,1)]])
+```
+
+## Измерения при разных температурах
+
+Сначала определим, как из одного ряда получить точку на графике.
+Отбрасываем начальное состояние и следующие $b$ проходов. Индекс
+последнего записанного измерения равен $b+n$. В расчёте всегда
+$n$ измерений, в том числе когда за проход не изменился ни один спин.
+
+```{python}
+#| label: measure-code
+def measure(L, T, b, n, seed, start='random'):
+    e, m, _ = run(L, T, b+n, seed, start)
+    return e[b+1:], m[b+1:]
+```
+
+Понадобятся средние модуля, двух чётных степеней момента, энергии, её квадрата и смешанного произведения.
+
+```{python}
+#| label: sample-moments
+def moments(e, m):
+    a = np.abs(m)
+    return np.array([a.mean(), (m**2).mean(), (m**4).mean(),
+                     e.mean(), (e**2).mean(), (e*a).mean()])
+```
+
+Ниже $a=\langle|m|\rangle$, $q=\langle m^2\rangle$, $r=\langle m^4\rangle$.
+Из первых двух моментов энергии получим теплоёмкость. Для восприимчивости
+при $h=0$ используем точную симметрию $\langle m\rangle=0$.
+Вторая магнитная кривая, $\chi_{|m|}$, описывает только флуктуации модуля.
+Последние две величины понадобятся при оценке $T_c$ и критических индексов.
+Вывод формул приведён в соответствующих разделах ниже.
+
+```{python}
+#| label: observables
+def observables(y, L, T):
+    a, q, r, e, e2, ea = np.moveaxis(y, -1, 0)
+    N = L**2
+    return dict(mag=a, energy=e, c=N*(e2-e**2)/T**2,
+                chi=N*q/T, chi_abs=N*(q-a**2)/T,
+                U=1-r/(3*q**2), slope=N*(e*a-ea)/(T**2*a))
+```
+
+Для каждого размера и каждой температуры используем независимые запуски.
+В холодной области чередуем две однородные конфигурации, чтобы не ждать
+исчезновения границы между полосами. При $T\geqslant 2{,}1$ половина
+стартов случайные. Выбор обоснован ниже на отдельных сериях с разными
+начальными условиями. Одна цепочка выполняется последовательно. В нескольких
+потоках запускаются только **разные** цепочки. При необходимости положите
+`workers = 1`. Начальные значения генераторов от числа потоков не зависят.
+
+```{python}
+#| label: scan-settings
+workers = 4
+sizes = (8, 12, 16, 24, 32)
+curves = (8, 16, 32)
+colors = {8: blue, 12: '#43747e', 16: green, 24: '#ab6647', 32: red}
+temps = np.array([1.5, 1.8, 2., 2.10, 2.16, 2.20, 2.22, 2.24, 2.26,
+                  Tc, 2.28, 2.30, 2.32, 2.34, 2.36, 2.40, 2.45, 2.50,
+                  2.60, 2.70, 2.80, 3.0, 3.5, 4.0])
+R = 8
+
+def protocol(T):
+    return (8192, 65536) if T == Tc else (4096, 32768)
+
+def experiment(job):
+    L, j, k = job
+    T = temps[j]
+    b, n = protocol(T)
+    starts = ('plus', 'random', 'minus', 'random') if T >= 2.1 else ('plus', 'minus')
+    seed = [1300, L, j, k]
+    e, m = measure(L, T, b, n, seed, starts[k % len(starts)])
+    return moments(e, m), (np.abs(m) if T == Tc else None)
+```
+
+```{python}
+#| label: temperature-scan
+jobs = [(L, j, k) for L in sizes for j, T in enumerate(temps)
+        if L in curves or T == Tc for k in range(R)]
+samples, critical = {}, {L: [] for L in sizes}
+with ThreadPoolExecutor(max_workers=workers) as pool:
+    for (L, j, k), (v, a) in zip(jobs, pool.map(experiment, jobs)):
+        samples.setdefault((L, temps[j]), []).append(v)
+        if a is not None:
+            critical[L].append(a)
+samples = {key: np.array(rows) for key, rows in samples.items()}
+critical = {L: np.stack(rows) for L, rows in critical.items()}
+attempts = sum(L**2 * sum(protocol(temps[j])) for L, j, k in jobs)
+print(len(jobs), 'цепочек,', f'{attempts:,}'.replace(',', ' '), 'попыток переворота.')
+```
+
+Нелинейные функции считаем после усреднения моментов по цепочкам.
+Ошибку оцениваем методом исключения по одной цепочке (jackknife).
+Если $\theta_{(-r)}$ получена без запуска $r$, то
+
+$$
+s_\theta^2=\frac{R-1}{R}\sum_{r=1}^R
+(\theta_{(-r)}-\overline{\theta}_{(-)})^2.
+$$
+
+Для среднего это в точности выборочное стандартное отклонение результатов
+запусков, делённое на $\sqrt R$. При небольшом $R$ оценка ошибки сама
+довольно шумна. Она не включает систематические сдвиги.
+
+```{python}
+#| label: estimates
+def estimate(z, L, T):
+    y = observables(z.mean(axis=0), L, T)
+    left = (z.sum(axis=0)-z)/(len(z)-1)
+    sub = observables(left, L, T)
+    err = {key: np.std(v, ddof=0)*np.sqrt(len(z)-1) for key, v in sub.items()}
+    return y, err
+
+data = {key: estimate(z, *key) for key, z in samples.items()}
+
+def series(key, L, grid=temps):
+    return np.array([[data[L, T][i][key] for T in grid] for i in (0, 1)])
+
+def at_tc(key):
+    return np.array([[data[L, Tc][i][key] for L in sizes] for i in (0, 1)])
+```
+
+## Кривая намагниченности и ошибки
+
+```{python}
+#| label: plot-series
+markers = {8:'s', 16:'^', 32:'o'}
+
+def draw(ax, key, L, grid=temps, join=True):
+    y, dy = series(key, L, grid)
+    ax.errorbar(grid, y, yerr=dy, fmt=markers[L], ls='-' if join else 'none',
+                color=colors[L], mec='white', mew=.8, ms=7.6, lw=2.,
+                capsize=3, elinewidth=1.6, label=rf'$L={L}$', zorder=3)
+
+def mag_axes(ax):
+    ax.set(xlabel='$T$', ylabel=r'$\langle |m|\rangle$',
+           xlim=(1.42,4.08), ylim=(-.055,1.05), xticks=[1.5,2,2.5,3,3.5,4])
+    theory(ax)
+```
+
+```{python}
+#| label: fig-first-curve
+#| fig-cap: 'Точки получены на решётке 16 × 16. Пунктир даёт точное решение на бесконечной решётке.'
+fig, ax = panel()
+mag_axes(ax)
+draw(ax, 'mag', 16, join=False)
+ax.legend(loc='upper right')
+plt.show()
+```
+
+### Зависимость от старта
+
+Для наглядности повторим запуски с первых слайдов, продлив до 3 000
+проходов. Добавим однородный старт. Номер `seed` в этой серии управляет
+случайными числами после задания общей картинки. Никакой закон физики
+не задаёт продолжительности этих переходных участков.
+
+```{python}
+#| label: warmup-runs
+warm = {k: abs(run(side, cold, 3000, k, s0=s0)[1]) for k in (15, 16)}
+warm['plus'] = abs(run(side, cold, 3000, 15, start='plus')[1])
+cuts = [0, 200, 600, 1200, 2400]
+
+def window(x, b, n=200):
+    return x[b+1:b+n+1].mean()
+```
+
+```{python}
+#| label: fig-burn
+#| fig-cap: 'При T = 1,8 одна реализация долго сохраняет две области. Пунктир даёт точное значение при бесконечном размере.'
+fig, ax = panel('Номер прохода', r'$|m|$', (9.0,5.45))
+for k, lab, c in [('plus', 'все +1', grey), (15,'случайный, 15', purple),
+                  (16, 'случайный, 16',green)]:
+    ax.plot(warm[k], lw=1.55, color=c, label=lab)
+ax.axhline(float(m_infinite(cold)), color=ink, ls='--', lw=1.7)
+ax.set(xlim=(0,3000), ylim=(-.03,1.06), xticks=[0,1000,2000,3000], yticks=[0,.5,1])
+ax.legend(loc='lower right', fontsize=16, frameon=True, edgecolor='none', framealpha=.93)
+plt.show()
+```
+
+```{python}
+#| label: burn-table
+md_table(['Пропущено', 'Старт +1', 'Случайный, 15', 'Случайный, 16'],
+         [[b]+[num(window(warm[k], b)) for k in ('plus', 15, 16)] for b in cuts])
+```
+
+### Один ряд и несколько независимых запусков
+
+Для проверки термализации в основной серии сравним средние из первой
+и второй половин оставленного ряда и две группы начальных состояний.
+При равновесии чётные функции спинов не зависят от знака однородного
+старта. Выборки из разных половин одной цепи могут быть связаны.
+Сначала считаем разность в каждой паре, затем её ошибку по запускам.
+
+```{python}
+#| label: stationarity
+a32 = critical[32]
+seed_means = a32.mean(axis=1)
+half = a32.shape[1]//2
+diff_half = a32[:,:half].mean(1)-a32[:,half:].mean(1)
+left, right = seed_means[::2], seed_means[1::2]
+diff_start = left.mean()-right.mean()
+err_start = np.hypot(sem(left),sem(right))
+print('L=32, Tc. Первая половина минус вторая:', num(diff_half.mean(),4),
+      '±', num(sem(diff_half),4))
+print('Однородный старт минус случайный:', num(diff_start,4), '±', num(err_start,4))
+```
+
+```{python}
+#| label: fig-seeds
+#| fig-cap: 'Восемь независимых оценок на решётке 32 × 32 при критической температуре. Полоса показывает одну стандартную ошибку общего среднего.'
+fig, ax = panel('Номер запуска', r'$\overline{|m|}$', (8.8,5.55))
+avg, se_runs = seed_means.mean(), sem(seed_means)
+ax.axhspan(avg-se_runs, avg+se_runs, fc=purple, alpha=.12)
+ax.axhline(avg, color=purple, ls='--', lw=2)
+for i, lab, c, sym in [(0,'однородный',blue,'s'),(1,'случайный',red,'o')]:
+    ax.scatter(np.arange(1+i,R+1,2), seed_means[i::2], s=110, color=c, marker=sym, label=lab)
+ax.set(xticks=range(1,R+1),xlim=(.5,8.5),ylim=(.631,.671),yticks=[.64,.65,.66])
+ax.legend(loc='upper center', ncol=2, fontsize=16, handletextpad=.1, columnspacing=.8)
+plt.show()
+```
+
+### Автокорреляция
+
+Для стационарного ряда $x_i$ с дисперсией $\sigma^2$ и нормированной
+автокорреляцией $\rho(k)$ у среднего по $n$ измерениям
+
+$$
+\operatorname{Var}(\bar x)=\frac{1}{n^2}\sum_{i,j=1}^n
+\operatorname{Cov}(x_i,x_j)
+=\frac{\sigma^2}{n}\left[1+2\sum_{k=1}^{n-1}
+\left(1-\frac{k}{n}\right)\rho(k)\right].
+$$
+
+Для каждого лага $k>0$ имеется $2(n-k)$ упорядоченных пар. При быстром
+спаде корреляций и $n\gg\tau_{\rm int}$ можно заменить скобки на
+$2\tau_{\rm int}$. Считаем автоковариацию свёрткой с нулевым дополнением,
+иначе конец ряда ошибочно встретится с началом. Сначала усредняем
+автоковариации отдельных цепей и только потом нормируем. Разные траектории
+не склеиваем. Вычитание выборочного среднего каждой цепи слегка занижает
+длинный хвост.
+
+```{python}
+#| label: acf-code
+def autocorr(rows, maxlag):
+    x = rows - rows.mean(axis=1, keepdims=True)
+    n = x.shape[1]
+    f = np.fft.rfft(x, n=2*n, axis=1)
+    c = np.fft.irfft(abs(f)**2, n=2*n, axis=1)
+    c = c[:, :maxlag+1].mean(axis=0)/(n-np.arange(maxlag+1))
+    return c/c[0]
+
+def integrated(rho, factor=6):
+    tau = .5 + np.cumsum(rho[1:])
+    good = np.flatnonzero(np.arange(1,len(rho)) >= factor*tau)
+    if not len(good):
+        raise ValueError('Увеличьте максимальный лаг.')
+    k = good[0]+1
+    return tau[k-1], k
+```
+
+Практическое правило окна — остановиться на первом лаге
+$K\geqslant 6\widehat\tau(K)$. Проверьте, как ответ меняется при множителях
+4 и 8. Суммирование до конца ряда обычно добавляет много шума.
+Малое оценённое время корреляции не исключает редкого перехода,
+который ни разу не произошёл.
+
+```{python}
+#| label: correlation-results
+rho = {L: autocorr(critical[L], 3000) for L in sizes}
+tau = {L: integrated(rho[L])[0] for L in sizes}
+neff = a32.size/(2*tau[32])
+naive = a32.std(ddof=1)/np.sqrt(a32.size)
+se_corr = naive*np.sqrt(2*tau[32])
+hot_abs = np.array([abs(measure(32,hot,500,8192,[907,k])[1]) for k in range(4)])
+hot_rho = autocorr(hot_abs, 500)
+for L in sizes:
+    print('L =', L, '  τ при множителях 4, 6, 8:', [num(integrated(rho[L],k)[0],1)
+                                                   for k in [4,6,8]])
+print('Горячая решётка, L=32:', num(integrated(hot_rho)[0],2))
+print('Эффективное число измерений:', round(neff))
+```
+
+```{python}
+#| label: fig-traces
+#| fig-cap: 'Первые 600 измерений после термализации. Масштаб обеих осей одинаков.'
+fig, axes = plt.subplots(2, 1, figsize=(9.0,5.9),sharex=True,
+                         gridspec_kw={'hspace':.18})
+for ax, a, lab, c in zip(axes, [a32[0], hot_abs[0]], [r'$T=T_c$', '$T=4$'], [purple, red]):
+    ax.plot(np.arange(1,601),a[:600],color=c,lw=1.6)
+    ax.set(xlim=(0,600),ylim=(-.04,1.06),yticks=[0,.5,1],ylabel=r'$|m|$')
+    ax.text(.96,.18 if ax is axes[0] else .73,lab,color=c,ha='right',
+            transform=ax.transAxes, bbox=dict(fc='white',ec='none',alpha=.9,pad=2))
+axes[1].set_xlabel('Номер измерения')
+plt.show()
+```
+
+```{python}
+#| label: fig-acf
+#| fig-cap: 'При критической температуре память о предыдущем состоянии растёт с размером решётки.'
+fig, ax = panel('Лаг $k$, проходы', r'$\rho(k)$')
+for L in curves:
+    ax.plot(rho[L][:401], color=colors[L], label=rf'$L={L}$')
+ax.plot(hot_rho[:401], ls=':', lw=1.8,color=ink,label='$L=32,\\ T=4$')
+ax.axhline(0,color=grey,lw=1)
+ax.set(xlim=(0,400),ylim=(-.085,1.05),yticks=[0,.5,1])
+ax.legend()
+plt.show()
+```
+
+```{python}
+#| label: error-table
+md_table(['Способ оценки', 'Стандартная ошибка'],
+         [['Считать все проходы независимыми', num(naive,5)],
+          ['Учесть автокорреляцию', num(se_corr,5)],
+          ['По восьми запускам', num(se_runs,5)]])
+```
+
+### Блоки и длина расчёта
+
+Разобьём каждую цепь на отрезки одинаковой длины $B$. Чем больше $B$,
+тем слабее связь между соседними блоками и тем меньше самих блоков.
+Используем выборочное стандартное отклонение средних по блокам,
+делённое на квадратный корень из числа блоков. Последняя точка
+$B=65\,536$ совпадает с оценкой по восьми запускам.
+
+```{python}
+#| label: fig-blocks
+#| fig-cap: 'Пунктиры дают ориентиры для сравнения с блоками.'
+blocks = 2**np.arange(17)
+block_err = np.array([sem(a32.reshape(-1, int(B)).mean(1)) for B in blocks])
+fig, ax = panel('Длина блока $B$', r'$10^3\,\mathrm{SE}$')
+ax.semilogx(blocks,1e3*block_err,'o-',color=purple,base=2,ms=6.5)
+ax.axhline(1e3*se_runs,ls='--',color=green,label='по запускам')
+ax.axhline(1e3*se_corr,ls=':',color=grey,label='по корреляции')
+ax.set(ylim=(0,1.25*1e3*max(se_corr,block_err.max())), xticks=blocks[::4])
+ax.legend(loc='upper left',fontsize=16)
+plt.show()
+```
+
+```{python}
+#| label: length-table
+md_table(['Проходов на запуск', 'Среднее по 8 запускам', 'Разброс запусков'],
+         [[str(n), num(a32[:,:n].mean(),4), num(a32[:,:n].mean(1).std(ddof=1),4)]
+          for n in [1024,4096,16384,65536]])
+```
+
+## Конечный размер
+
+```{python}
+#| label: fig-sizes
+#| fig-cap: 'С ростом L спад становится круче. Вертикальная линия отмечает точную критическую температуру.'
+fig, ax = panel()
+mag_axes(ax)
+for L in curves:
+    draw(ax,'mag',L)
+ax.legend(loc='upper right')
+plt.show()
+```
+
+```{python}
+#| label: size-table
+md_table(['$L$', '$T=1{,}8$', '$T=T_c$', '$T=4$', r'$\tau_{\rm int}(T_c)$'],
+         [[L]+[num(data[L,T][0]['mag'],4) for T in (cold,Tc,hot)]+[num(tau[L],1)]
+          for L in curves])
+```
+
+```{python}
+#| label: fig-three-temperatures
+#| fig-cap: 'Последние конфигурации трёх цепей на решётке 48 × 48. У каждой свой случайный старт.'
+fig, axes = plt.subplots(1,3,figsize=(13.6,4.7),gridspec_kw={'wspace':.07})
+for ax, T, lab, k in zip(axes,[cold,Tc,hot],['$T=1{,}8$','$T=T_c$','$T=4$'],[120,127,122]):
+    _, _, state = run(48,T,10000,k,frames=[10000])
+    picture(ax,state[0],lab)
+plt.show()
+```
+
+## Энергия, теплоёмкость и магнитная восприимчивость
+
+При фиксированном поле и наблюдаемой $A$, которая явно не зависит от $T$,
+дифференцирование суммы даёт
+
+$$
+\frac{\partial \langle A\rangle}{\partial T}
+=\frac{\langle AE\rangle-\langle A\rangle\langle E\rangle}{T^2}.
+$$
+
+Здесь $E$ — **полная** энергия. В расчёте храним $e=E/N$, поэтому
+$c=\partial_T\langle e\rangle=N\operatorname{Var}(e)/T^2$.
+Аналогично, поскольку $E(h)=E(0)-hM$,
+
+$$
+\chi_L=\left.\frac{\partial\langle m\rangle}{\partial h}\right|_{h=0}
+ =\frac{N}{T}\left(\langle m^2\rangle-\langle m\rangle^2\right)
+ =\frac{N}{T}\langle m^2\rangle.
+$$
+
+Последнее равенство точно для конечной периодической системы в нулевом
+поле. Если цепь не меняет знак, непосредственная подстановка её среднего
+вместо $\langle m\rangle=0$ даст другую величину. Для сравнения
+$\chi_{|m|}=N\operatorname{Var}(|m|)/T$ характеризует ширину распределения
+**модуля**. В эту величину не входит разброс между двумя знаками.
+Даже при $T>T_c$ она в общем случае отличается от $\chi_L$.
+
+```{python}
+#| label: fig-energy
+#| fig-cap: 'Участок самого быстрого изменения средней энергии соответствует максимуму теплоёмкости.'
+fig, axes = plt.subplots(1,2,figsize=(14.5,5.25),gridspec_kw={'wspace':.32})
+for ax, key, label in zip(axes, ['energy','c'], [r'$\langle e\rangle$','$c$']):
+    tc_line(ax)
+    for L in curves:
+        draw(ax, key, L)
+    ax.set(xlabel='$T$', ylabel=label,xlim=(1.42,4.05),xticks=[1.5,2,2.5,3,3.5,4])
+axes[0].legend(loc='upper left',fontsize=17)
+axes[1].set_ylim(0,2.05)
+plt.show()
+```
+
+```{python}
+#| label: fig-heat
+#| fig-cap: 'Теплоёмкость на один спин. Во всех трёх расчётах поле равно нулю.'
+fig, ax = panel('$T$', '$c$')
+tc_line(ax)
+for L in curves:
+    draw(ax,'c',L,temps[(temps>=2.) & (temps<=2.7)])
+ax.set(xlim=(1.98,2.72),ylim=(.42,2.02),xticks=[2.,2.2,2.4,2.6],yticks=[.5,1,1.5,2])
+ax.legend(loc='upper right')
+plt.show()
+```
+
+```{python}
+#| label: fig-chi
+#| fig-cap: 'Магнитная восприимчивость конечной решётки при нулевом поле. Учитываются оба знака момента.'
+fig, ax = panel('$T$',r'$\chi_L$')
+tc_line(ax)
+for L in curves:
+    draw(ax,'chi',L)
+ax.set(xlim=(1.45,4.05),ylim=(-14,710),xticks=[1.5,2,2.5,3,3.5,4])
+ax.legend()
+plt.show()
+```
+
+```{python}
+#| label: fig-chi-abs
+#| fig-cap: 'Флуктуации модуля намагниченности. С увеличением решётки максимум растёт и смещается к критической температуре.'
+fig, ax = panel('$T$',r'$\chi_{|m|}$')
+tc_line(ax)
+for L in curves:
+    draw(ax,'chi_abs',L,temps[(temps>=1.8) & (temps<=3.)])
+ax.set(xlim=(1.78,3.02),ylim=(-.6,22.7),xticks=[1.8,2.1,2.4,2.7,3.])
+ax.legend()
+plt.show()
+```
+
+```{python}
+#| label: peaks
+def peak(key, L):
+    y, dy = series(key, L)
+    k = y.argmax()
+    return temps[k], y[k], dy[k]
+
+md_table(['$L$', '$T$ пика $c$', '$c$ в пике', r'$T$ пика $\chi_{|m|}$',
+          r'$\chi_{|m|}$ в пике'],
+         [[L]+[s for key in ('c','chi_abs') for t,y,err in [peak(key,L)]
+               for s in (num(t,2),num(y,2)+' ± '+num(err,2))] for L in curves])
+```
+
+Оценки на сетке зависят и от её шага, и от шума. Ошибка в последнем
+столбце относится к значению в выбранном узле при фиксированной температуре.
+Чтобы оценить неопределённость **положения** максимума, пришлось бы
+в каждой повторной выборке заново искать пик.
+
+## Можно ли найти критическую температуру по самим данным?
+
+Для кумулянта Биндера $U_L=1-\langle m^4\rangle/(3\langle m^2\rangle^2)$
+исключим точку, заранее поставленную в $T_c$. Возьмём ближайшую к
+резкому спаду область и найдём первое изменение знака разности кривых
+для каждой пары в диапазоне от 2,20 до 2,34. Между соседними узлами
+линейно интерполируем разность. Разброс пересечений показывает порядок
+неопределённости, но не является доверительным интервалом.
+
+```{python}
+#| label: find-crossings
+regular = temps[(temps>=2.20) & (temps<=2.34) & (temps!=Tc)]
+
+def crossing(L1, L2):
+    d = series('U',L1,regular)[0] - series('U',L2,regular)[0]
+    changes = np.flatnonzero(d[:-1]*d[1:] <= 0)
+    if not len(changes):
+        return np.nan
+    i = changes[0]
+    return regular[i]-d[i]*(regular[i+1]-regular[i])/(d[i+1]-d[i])
+
+pairs = [(8,16),(8,32),(16,32)]
+crossings = [crossing(*p) for p in pairs]
+print('Пересечения:', [(p, num(t,4)) for p,t in zip(pairs,crossings)])
+```
+
+```{python}
+#| label: fig-binder
+#| fig-cap: 'Кривые Биндера без точки в известной критической температуре. Вертикальная линия добавлена для сравнения.'
+fig, ax = panel('$T$', r'$U_L$', (9.,5.9))
+tc_line(ax)
+for L in curves:
+    draw(ax,'U',L,regular[regular<=2.32])
+ax.set(xlim=(2.197,2.321),ylim=(.505,.664),xticks=[2.2,2.24,2.28,2.32])
+ax.legend(loc='lower left', fontsize=17)
+plt.show()
+```
+
+## Критические индексы
+
+### Два спина на одном снимке
+
+При $T>T_c$ среднее каждого спина равно нулю. Для расстояния $r$
+возьмём произведения спинов вдоль обеих осей. Усредним по всем началам
+отрезка и по снимкам. Используем расстояния только до половины стороны
+периодической решётки. Около $T_c$ периодические копии влияют на форму
+кривой, поэтому извлекать из неё $\xi$ простой экспоненциальной подгонкой
+на всём интервале нельзя.
+
+```{python}
+#| label: spatial-correlation
+def spatial_corr(T, seed, L=32):
+    frames = np.arange(4112, 20481, 16)
+    e, _, photos = run(L,T,frames[-1],seed,frames=frames)
+    G = []
+    for r in range(L//2+1):
+        horizontal = np.roll(photos,r,axis=2)
+        vertical = np.roll(photos,r,axis=1)
+        G.append(np.mean(photos*(horizontal+vertical))/2)
+    assert G[0] == 1 and np.isclose(G[1],-e[frames].mean()/2)
+    return G
+
+distance = {T: spatial_corr(T, 900+j) for j,T in enumerate((2.36,2.60,hot))}
+```
+
+```{python}
+#| label: fig-distance
+#| fig-cap: 'Корреляция двух спинов на одной решётке 32 × 32. Все три температуры выше критической.'
+fig, ax = panel('Расстояние $r$', '$G(r)$')
+for (T, G), c in zip(distance.items(), (blue, green, red)):
+    ax.plot(G, 'o-', color=c, ms=5, label='T = '+num(T,2))
+ax.axhline(0, color=grey, lw=1.1)
+ax.set(xlim=(-.2,16.3), ylim=(-.035,1.05), xticks=[0,4,8,12,16],yticks=[0,.5,1])
+ax.legend()
+plt.show()
+```
+
+
+### От кривой к наклону
+
+Проверим, как быстро исчезает точная спонтанная намагниченность.
+При $t=(T-T_c)/T_c<0$ аргумент степени $1/8$ имеет простой нуль.
+Поэтому $m_\infty\sim(-t)^{1/8}$. Из-за медленного спада даже на
+расстоянии $10^{-4}T_c$ от перехода намагниченность ещё заметна.
+
+```{python}
+#| label: fig-beta
+#| fig-cap: 'Наклон точной кривой в двойном логарифмическом масштабе стремится к 1/8.'
+u = np.logspace(-6,-.45,250)
+fig, ax = panel(r'$-t=(T_c-T)/T_c$',r'$m_\infty$')
+ax.loglog(u,m_infinite(Tc*(1-u)),color=purple,label='точная кривая')
+ax.loglog(u,(4*np.sqrt(2)*np.log(1+np.sqrt(2))*u)**(1/8),
+          ls='--',color=ink,label=r'$\sim(-t)^{1/8}$')
+ax.set(xticks=[1e-6,1e-4,1e-2,1e-1],ylim=(.19,1.3))
+ax.yaxis.set_major_locator(FixedLocator([.2,.3,.5,1]))
+ax.set_yticklabels(['0,2','0,3','0,5','1'])
+ax.yaxis.set_minor_formatter(NullFormatter())
+ax.legend(loc='upper left', fontsize=16)
+plt.show()
+```
+
+При фиксированном $T_c$ измерим три наклона. По гипотезе
+масштабного подобия для конечных систем
+
+$$
+a_L(T)=L^{-\beta/\nu}f(tL^{1/\nu}),\qquad
+\chi_L(T)=L^{\gamma/\nu}g(tL^{1/\nu}),\qquad a_L=\langle|m|\rangle.
+$$
+
+Далее $D_L=-\partial_T\ln a_L|_{T_c}\propto L^{1/\nu}$, если
+$f'(0)\ne0$. Производную можно вычислить без новой температурной сетки,
+
+$$
+D_L=\frac{N(\langle e\rangle\langle |m|\rangle-\langle e|m|\rangle)}
+              {T_c^2\langle |m|\rangle}.
+$$
+
+По наклонам прямых в координатах $(\ln L,\ln y)$ получаем $\beta/\nu$,
+$\gamma/\nu$ и $1/\nu$. Теплоёмкость сравниваем с $A\ln L+B$.
+Все размеры имеют одинаковый вес. Это проверка ведущих законов на узком
+диапазоне $L$, без подгонки поправок к скейлингу.
+
+```{python}
+#| label: fit-code
+def power(L, y):
+    x = np.log(L)
+    x = x - x.mean()
+    return (np.log(y) @ x)/(x @ x)
+
+def indices(L, mag, chi, slope):
+    b = -power(L, mag)
+    g = power(L, chi)
+    p = power(L, slope)
+    return np.stack([b, g, p, b/p, g/p, 1/p], axis=-1)
+```
+
+Статистическую ошибку оценим бутстрепом. Повторно выбираем с возвращением
+**целые запуски**, сохраняя связь моментов внутри одного запуска. Для
+каждого размера выборка своя. По каждой выборке оцениваем все три наклона
+и их отношения. Вариация минимального размера проверяет другую причину
+изменения результата.
+
+```{python}
+#| label: fit-results
+Lvals = np.array(sizes)
+fitkeys = ('mag','chi','slope')
+fitdata = [at_tc(key)[0] for key in fitkeys]
+fitted = indices(Lvals,*fitdata)
+truth = np.array([1/8, 7/4, 1., 1/8, 7/4, 1.])
+
+def resample(L, rng, count=3000):
+    idx = rng.integers(R, size=(count, R))
+    return observables(samples[L,Tc][idx].mean(axis=1), L, Tc)
+
+rng_boot = np.random.default_rng(202613)
+boots = [resample(L,rng_boot) for L in sizes]
+bootdata = [np.column_stack([z[key] for z in boots]) for key in fitkeys]
+unc = indices(Lvals,*bootdata).std(axis=0,ddof=1)
+print('Оценки:', np.round(fitted,5))
+print('Статистические ошибки:', np.round(unc,5))
+print('Теплоёмкость, A и B:', np.polyfit(np.log(Lvals), at_tc('c')[0], 1))
+```
+
+```{python}
+#| label: fig-fits
+#| fig-cap: 'Точки получены при точном значении критической температуры. Прямые проведены по пяти размерам без фиксации наклонов.'
+fig, axes = plt.subplots(1, 3, figsize=(15.4,4.95),gridspec_kw={'wspace':.42})
+for ax, key, label, c, yt in zip(axes,fitkeys,[r'$\langle|m|\rangle$',r'$\chi_L$',r'$D_L$'],
+                                 [purple,green,blue],[[.65,.70,.75],[20,50,100,200],[1,2,3,4]]):
+    y, err = at_tc(key)
+    coef = np.polyfit(np.log(Lvals),np.log(y),1)
+    ax.set(xscale='log', yscale='log', xlabel='$L$',xlim=(7.1,35.9))
+    ax.set_title(label, fontsize=25, pad=10)
+    ax.plot(Lvals,np.exp(np.polyval(coef,np.log(Lvals))),color=ink,lw=2,ls='--')
+    ax.errorbar(Lvals,y,yerr=err,fmt='o',ms=8,color=c,capsize=4,lw=2)
+    for axis, ticks in [(ax.xaxis,Lvals),(ax.yaxis,yt)]:
+        axis.set_major_locator(FixedLocator(ticks))
+        axis.set_minor_formatter(NullFormatter())
+        axis.set_ticklabels([str(t).replace('.',',') for t in ticks],fontsize=17)
+    ax.margins(y=.16)
+plt.show()
+```
+
+```{python}
+#| label: ratios-table
+names_fit = [r'$\beta/\nu$',r'$\gamma/\nu$',r'$1/\nu$',r'$\beta$',r'$\gamma$',r'$\nu$']
+md_table(['Величина','Оценка','Точное значение'],
+         [[names_fit[i],num(fitted[i],3)+' ± '+num(unc[i],3),num(truth[i],3)]
+          for i in range(3)])
+```
+
+```{python}
+#| label: cutoff-table
+fit_windows = [indices(Lvals[i:],*[a[i:] for a in fitdata]) for i in range(3)]
+md_table(['Диапазон $L$',r'$\beta$',r'$\gamma$',r'$\nu$'],
+         [[f'{sizes[i]}–32']+[num(v) for v in x[3:]] for i,x in enumerate(fit_windows)]
+         +[['Точно','0,125','1,750','1,000']])
+```
+
+```{python}
+#| label: fig-log-c
+#| fig-cap: 'Теплоёмкость при критической температуре. По горизонтали линейно отложен логарифм размера.'
+v, dv = at_tc('c')
+A, B = np.polyfit(np.log(Lvals),v,1)
+fig, ax = panel(r'$\ln L$',r'$c(T_c)$')
+ax.plot(np.log(Lvals),A*np.log(Lvals)+B,ls='--',color=ink,label=r'$A\ln L+B$')
+ax.errorbar(np.log(Lvals),v,yerr=dv,fmt='o',color=red,ms=9,capsize=5,label='расчёт')
+ax.legend(loc='upper left')
+ax.set(xticks=[2,2.5,3,3.5],ylim=(1.04,1.99),yticks=[1.2,1.4,1.6,1.8])
+plt.show()
+```
+
+## Независимые проверки
+
+На квадрате $4\times4$ по всем $65\,536$ состояниям посчитаем
+$\langle e\rangle$, $\langle m\rangle$, $\langle|m|\rangle$.
+Численно продифференцируем их по температуре или полю центральной
+разностью. Это проверяет нормировку и знак во флуктуационных формулах.
+Отдельно проверим код эволюции, преобразование Фурье, ошибки, аналитические
+пределы и чувствительность к диапазону размеров.
+
+```{python}
+#| label: checks
+def exact_means(T, h=0.):
+    p = gibbs(E4, M4, T, h)
+    return np.array([p@E4, p@M4, p@abs(M4)])/16
+
+def finite_difference_test(T, step=1e-5):
+    p = gibbs(E4, M4, T)
+    e, m = E4/16, M4/16
+    z = np.array([p@abs(m),p@(m**2),p@(m**4),p@e,p@(e**2),p@(e*abs(m))])
+    obs = observables(z, 4, T)
+    dT = (exact_means(T+step)-exact_means(T-step))/(2*step)
+    dh = (exact_means(T,step)-exact_means(T,-step))/(2*step)
+    assert abs(exact_means(T)[1]) < 1e-14
+    assert np.isclose(dT[0], obs['c'], rtol=2e-7)
+    assert np.isclose(dh[1], obs['chi'], rtol=2e-7)
+    assert np.isclose(-dT[2]/z[0], obs['slope'], rtol=2e-7)
+
+for T in (cold, Tc, hot):
+    finite_difference_test(T)
+    assert np.isclose(level_prob(T).sum(), 1)
+    assert np.isclose(gibbs(E3, M3, T)@M3, 0)
+assert np.isclose(np.sinh(2/Tc), 1)
+assert np.allclose(m_infinite([0,Tc,hot]), [1,0,0])
+T_test = np.linspace(.6,Tc-.0001,500)
+assert np.allclose(m_infinite(T_test),(1-np.sinh(2/T_test)**(-4))**.125)
+assert energy(initial(8,2,'plus')) == -128 and energy(checker) == 128
+assert energy(stripe) == -96 and np.sum(stripe) == 0
+for e, m, frames in film:
+    assert np.allclose(e[times], [energy(s)/s.size for s in frames])
+    assert np.allclose(m[times], frames.mean(axis=(1,2)))
+assert np.allclose(warm[15][:601], abs(film[0][1]))
+assert all(np.allclose(critical[L].mean(1), samples[L,Tc][:,0]) for L in sizes)
+assert np.isclose(se_runs, data[32,Tc][1]['mag'])
+assert np.isclose(block_err[0], naive) and np.isclose(block_err[-1], se_runs)
+for value, err in data.values():
+    assert 0 <= value['mag'] <= 1 and -2 <= value['energy'] <= 2
+    assert value['c'] >= 0 and value['chi'] >= value['chi_abs'] >= 0
+    assert np.isfinite(list(err.values())).all()
+short = a32[0,:300]
+v = short-short.mean()
+direct = np.array([v[:len(v)-k]@v[k:]/(len(v)-k) for k in range(26)])
+assert np.allclose(autocorr(short[None,:],25),direct/direct[0])
+assert np.isclose(power(Lvals, Lvals.astype(float)**(-.125)), -.125)
+print('Проверки пройдены. Изменение диапазона размеров:')
+for k, z in enumerate(fit_windows):
+    print(f'L ≥ {sizes[k]}:', np.round(z,4))
+```
+
+## Что можно изменить самостоятельно
+
+1. Установите для двух холодных копий разные `seed` при одном и том же
+   `s0`. Как часто через 600 проходов решётка ещё разбита на полосы?
+2. Замените $|m|$ на $e$ в анализе автокорреляции. Сохранится ли
+   эффективный объём выборки? Передайте массивы рядов энергии из
+   `experiment` в `autocorr`.
+3. Оцените $\beta/\nu$ по трём общим размерам при $T=2{,}26$,
+   $T=T_c$ и $T=2{,}28$. Сравните с ошибкой при фиксированном $T_c$.
+
+```{python}
+#| label: shifted-temperature
+for T in (2.26,Tc,2.28):
+    a = [data[L,T][0]['mag'] for L in curves]
+    print('T =', num(T,5), '  кажущееся β/ν =', num(-power(curves,a),4))
+```
+
+## Литература
+
+- [Л. Онсагер. Свободная энергия квадратной решётки, 1944](https://doi.org/10.1103/PhysRev.65.117).
+- [Ч. Н. Янг. Спонтанная намагниченность, 1952](https://doi.org/10.1103/PhysRev.85.808).
+- [Н. Метрополис и соавторы. Метод выборки, 1953](https://doi.org/10.1063/1.1699114).
+- [Б. Маккой. Точные результаты для модели Изинга](https://www.scholarpedia.org/article/Ising_model%3A_exact_results).
+- [М. Тройер. Вычислительная физика, гл. 7](https://archiv.ifb.ethz.ch/education/IntroductionComPhys/ScriptTroyer.pdf#page=84).
+

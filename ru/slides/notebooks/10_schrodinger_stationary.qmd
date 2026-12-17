@@ -1,0 +1,1222 @@
+---
+title: "Стационарная квантовая механика — код к лекции 10"
+lang: ru
+jupyter: python3
+---
+
+<!-- Вставки в презентацию адресуются по label. Запускать ячейки сверху вниз. -->
+
+```{python}
+#| label: setup
+import html
+import re
+import numpy as np
+import matplotlib.pyplot as plt
+from matplotlib.patches import Arc, Circle, FancyArrowPatch, Wedge
+from scipy.integrate import simpson, quad, quad_vec
+from scipy.linalg import eigh
+from scipy.optimize import brentq, minimize_scalar, minimize
+from scipy.special import hyp2f1, rgamma, gamma, eval_legendre, spherical_jn, spherical_yn, roots_legendre
+from IPython.display import HTML, display
+
+# Формулы набирает mathtext. Для подписей по-русски не нужна установка LaTeX.
+plt.rcParams.update({
+    'text.usetex': False, 'mathtext.fontset': 'cm',
+    'font.family': 'serif', 'font.serif': ['DejaVu Serif'],
+    'font.size': 23, 'axes.labelsize': 27, 'legend.fontsize': 19,
+    'xtick.labelsize': 20, 'ytick.labelsize': 20,
+    'axes.linewidth': 1.35, 'lines.linewidth': 3,
+    'xtick.direction': 'in', 'ytick.direction': 'in',
+    'xtick.major.size': 6, 'ytick.major.size': 6,
+    'axes.unicode_minus': True, 'figure.dpi': 135, 'savefig.dpi': 300,
+    'legend.frameon': False, 'legend.handlelength': 1.65,
+    'legend.borderaxespad': .35, 'legend.labelspacing': .32,
+})
+blue, red, green, grey, ink = '#206bac', '#bf3c2b', '#00836d', '#6b7280', '#20242a'
+
+def _cell_html(value):
+    parts = re.split(r'\$([^$]+)\$', str(value))
+    return ''.join(f'<span class="math inline">\\({html.escape(p)}\\)</span>'
+                   if i % 2 else html.escape(p) for i, p in enumerate(parts))
+
+def md_table(header, rows):
+    """HTML-таблица с формулами MathJax для Quarto embed."""
+    th = ''.join(f'<th>{_cell_html(h)}</th>' for h in header)
+    trs = ''.join('<tr>' + ''.join(f'<td>{_cell_html(c)}</td>' for c in row)
+                  + '</tr>' for row in rows)
+    display(HTML(f'<table><thead><tr>{th}</tr></thead><tbody>{trs}</tbody></table>'))
+
+def num(x, n=4):
+    return f'{x:.{n}f}'.replace('-', '−').replace('.', ',')
+
+def sci(x, digits=1):
+    m, p = f'{x:.{digits}e}'.split('e')
+    return '$' + m.replace('.', '{,}') + r'\cdot 10^{' + str(int(p)) + '}$'
+
+def panel(xlabel='', ylabel='', size=(8, 5)):
+    fig, ax = plt.subplots(figsize=size)
+    ax.set(xlabel=xlabel, ylabel=ylabel)
+    return fig, ax
+
+def axis0(ax):
+    ax.axhline(0, color=grey, lw=1.4, zorder=0)
+
+def arrow(ax, a, b, color=ink, style='-|>', lw=2, scale=20):
+    ax.add_patch(FancyArrowPatch(a, b, arrowstyle=style, mutation_scale=scale,
+                                color=color, lw=lw, shrinkA=0, shrinkB=0))
+```
+
+<!-- ======================= 1. ОДНА ЯМА, ДВЕ ЗАДАЧИ ======================= -->
+
+Координата измеряется в единицах $a$, энергия в $E_a=\hbar^2/(2ma^2)$.
+Начнём с ямы Пёшля — Теллера $V(x)=-g/\cosh^2 x$ с глубиной $g=6$.
+При рассеянии сравним глубины $6$ и $3{,}75$. Затем перенесём тот же профиль в пространство
+и проверим, как изменится результат при растяжении ямы. В задаче о парциальных
+волнах $a$ обозначает радиус сферической прямоугольной ямы.
+Требуются NumPy, SciPy, Matplotlib и IPython.
+
+```{python}
+#| label: reference
+def V(x, depth=6.):
+    # Равносильная запись без переполнения cosh на бесконечном интервале.
+    z = np.exp(-2*np.abs(x))
+    return -4*depth*z/(1+z)**2
+
+def psi_exact(x, n):
+    """Два нормированных собственных состояния на всей прямой."""
+    if n == 0:
+        return np.sqrt(3)/2 / np.cosh(x)**2
+    if n == 1:
+        return np.sqrt(1.5)*np.tanh(x)/np.cosh(x)
+    raise ValueError('Связаны только n=0 и n=1.')
+
+exact_E = np.array([-4.,-1.])
+brackets = [(-4.6,-3.3),(-1.5,-.55)]
+x_grid = np.linspace(-5,5,901)
+```
+
+```{python}
+#| label: fig-two-tasks
+#| fig-cap: 'Синяя кривая задаёт потенциал. Зелёные отрезки показывают два связанных уровня.'
+fig,ax=panel('$x$','Энергия',size=(8.4,5.25))
+x=np.linspace(-3.45,3.45,801)
+ax.fill_between(x,V(x),0,color=blue,alpha=.09)
+ax.plot(x,V(x),lw=3.5,color=blue)
+axis0(ax)
+ax.plot([-3.45,3.45],[1,1],color=red,ls=':',lw=1.6)
+arrow(ax,(-3.13,1),(-1.6,1),red,lw=3)
+ax.text(-1.53,1.26,'пучок электронов',color=red,fontsize=19)
+for n,E in enumerate(exact_E):
+    turn=np.arccosh(np.sqrt(-6/E))
+    ax.hlines(E,-turn,turn,color=green,lw=4)
+    ax.text(0,E+.12,rf'$E_{n}$',color=green,fontsize=23,ha='center')
+ax.annotate('потенциал $V(x)$',(.85,V(.85)),(1.0,-5.20),ha='left',
+            color=blue,fontsize=19,arrowprops=dict(arrowstyle='->',color=blue,lw=1.9))
+ax.set(xlim=(-3.45,3.45),ylim=(-6.35,2.38),xticks=[-3,0,3],
+       yticks=[-6,-4,-1,0,1],yticklabels=['','','','$0$',''])
+plt.show()
+
+```
+
+```{python}
+#| label: fig-two-tails
+#| fig-cap: 'Верхняя панель показывает яму. Две нижние — решения для разных энергий.'
+def plane_pt(x,k):
+    z=np.tanh(x)
+    return np.exp(1j*k*x)*(3*z*z-1-k*k-3j*k*z)/(2-k*k+3j*k)
+fig,axes=plt.subplots(3,1,figsize=(8.4,6.35),sharex=True,
+                      gridspec_kw={'hspace':.09,'height_ratios':[1.,1.,1.16]})
+for ax in axes:
+    ax.axvspan(-1.65,1.65,color=grey,alpha=.07)
+    axis0(ax)
+    ax.set(xlim=(-5,5),yticks=[],xticks=[-4,-2,0,2,4])
+x=x_grid
+axes[0].plot(x,V(x),color=blue,lw=3.4)
+axes[0].fill_between(x,V(x),0,color=blue,alpha=.11)
+axes[0].set(ylim=(-6.8,1.0),ylabel='$V$')
+axes[0].text(-4.75,-4.85,'потенциал',color=blue,fontsize=18)
+axes[1].plot(x,psi_exact(x,0),color=green)
+axes[1].text(-4.68,.56,'$E<0$',color=green,fontsize=23)
+axes[1].set(ylim=(-.15,1.02),ylabel=r'$\psi$')
+axes[2].plot(x,plane_pt(x,2.).real,color=red)
+axes[2].text(-4.68,1.05,'$E>0$',color=red,fontsize=21,va='bottom')
+axes[2].set(xlabel='$x$',ylim=(-1.19,1.83),ylabel=r'$\mathrm{Re}\,\psi$')
+plt.show()
+
+```
+
+```{python}
+#| label: fig-boundary
+#| fig-cap: 'Из двух экспонент на каждом конце оставляем убывающую.'
+fig, ax = panel('$x$',r'$\psi$')
+ax.axvspan(-1.7,1.7,alpha=.10,color=grey)
+ax.plot(x_grid,1/np.cosh(x_grid)**2,color=blue,lw=3.5)
+for sign in [1,-1]:
+    t=np.linspace(1.7,5,220)
+    ax.plot(sign*t,(np.cosh(1.7)**-2)*np.exp(2*(t-1.7)),color=red,ls='--',lw=2)
+ax.text(-4.8,.12,r'$e^{+\kappa x}$',color=blue)
+ax.text(2.9,.12,r'$e^{-\kappa x}$',color=blue)
+ax.text(-4.8,.86,'растёт',color=red,fontsize=18)
+ax.text(2.93,.86,'растёт',color=red,fontsize=18)
+ax.set(xlim=(-5,5),ylim=(-.06,1.15),yticks=[0,1],xticks=[-4,-2,0,2,4])
+plt.show()
+```
+
+```{python}
+#| label: fig-states
+#| fig-cap: 'Графики волновых функций сдвинуты на высоту своих уровней.'
+fig, ax = panel('$x$',r'$E$')
+ax.fill_between(x_grid,V(x_grid),0,color=grey,alpha=.07)
+ax.plot(x_grid,V(x_grid),color=blue,lw=2.4)
+axis0(ax)
+for n,c in enumerate([green,red]):
+    ax.axhline(exact_E[n],lw=1.6,ls=':',color=c)
+    ax.plot(x_grid,exact_E[n]+1.12*psi_exact(x_grid,n),color=c)
+    ax.text(2.38,exact_E[n]+.38,rf'$E_{n}={int(exact_E[n])}$',fontsize=20,color=c)
+ax.set(xlim=(-4.4,4.4),ylim=(-6.25,.25),yticks=[-6,-4,-1,0])
+plt.show()
+```
+
+**Как получить эталон.** При энергии $E=-\kappa^2$ и $g=6$ представим
+$\psi(x)=e^{\kappa x}F((1+\tanh x)/2)$. Производная аргумента равна
+$2z(1-z)$, где в этом выводе $z=(1+\tanh x)/2$. Тогда
+
+$$
+z(1-z)\frac{d^2 F}{dz^2}+(1+\kappa-2z)\frac{dF}{dz}+6F=0.
+$$
+
+Гипергеометрическое решение, регулярное слева, — многочлен
+$\,{}_2F_1(-2,3;1+\kappa;z)=1-6z/(1+\kappa)+12z^2/[(1+\kappa)(2+\kappa)]$.
+При $z\to0$ этот множитель стремится к единице. Справа, при $z\to1$,
+коэффициент растущей экспоненты по
+[формуле Гаусса](https://dlmf.nist.gov/15.4.E20) равен
+
+$$
+B=\frac{\Gamma(1+\kappa)\Gamma(\kappa)}
+{\Gamma(\kappa+3)\Gamma(\kappa-2)}
+=\frac{(\kappa-1)(\kappa-2)}{(\kappa+1)(\kappa+2)}.
+$$
+
+У гамма-функции [простые полюсы](https://dlmf.nist.gov/5.2#i)
+в нуле и отрицательных целых точках. Вычисляем обратную гамма-функцию
+непосредственно, чтобы при $\kappa=1,2$ получить ноль.
+В этих точках многочлены равны соответственно $(1-z)(1-2z)$ и $(1-z)^2$.
+После умножения на экспоненту они убывают и при $x\to+\infty$.
+
+```{python}
+#| label: exact-check
+def growing(k):
+    return gamma(1+k)*gamma(k)*rgamma(k+3)*rgamma(k-2)
+
+kap=np.array([.25,.7,1.,1.3,1.9,2.,2.2])
+assert np.allclose(growing(kap),hyp2f1(-2,3,kap+1,1.),atol=2e-14)
+assert np.allclose(growing(kap),(kap-1)*(kap-2)/((kap+1)*(kap+2)))
+for n,k in enumerate([2.,1.]):
+    x_test=np.linspace(-3,3,401)
+    psi=np.exp(k*x_test)*hyp2f1(-2,3,1+k,(1+np.tanh(x_test))/2)
+    scale=[2*np.sqrt(3),-np.sqrt(6)][n]
+    assert np.max(abs(scale*psi-psi_exact(x_test,n)))<3.e-12
+```
+
+<!-- ======================= 2. СТРЕЛЬБА ======================= -->
+
+Используем один и тот же шаг RK4 на всей лекции. При движении справа налево
+шаг отрицателен. Допускается массив энергий. В этом случае все пробные
+решения обновляются одновременно. Для комплексных волн сохраняем мнимую часть.
+
+```{python}
+#| label: rk4
+def propagate(E, x0, x1, y0, N, potential=V, history=False):
+    """Решает u'' = (V-E)u. Старт y0=(u, du/dx), N полных шагов."""
+    h = (x1-x0)/N
+    grid = np.linspace(x0,x1,2*N+1)
+    E = np.asarray(E)
+    u, v, _ = np.broadcast_arrays(y0[0], y0[1], E)
+    dtype = np.result_type(u,v,E,float)
+    u,v = u.astype(dtype),v.astype(dtype)
+    if history:
+        path = np.empty((2,N+1)+u.shape,dtype=dtype)
+        path[0,0],path[1,0] = u,v
+    # Для обычного потенциала значения можно вычислить один раз для всех E.
+    U = potential(grid)
+    for i in range(N):
+        a,b,c = U[2*i]-E,U[2*i+1]-E,U[2*i+2]-E
+        k1,m1 = v, a*u
+        k2,m2 = v+h*m1/2, b*(u+h*k1/2)
+        k3,m3 = v+h*m2/2, b*(u+h*k2/2)
+        k4,m4 = v+h*m3, c*(u+h*k3)
+        u = u+h*(k1+2*k2+2*k3+k4)/6
+        v = v+h*(m1+2*m2+2*m3+m4)/6
+        if history:
+            path[0,i+1],path[1,i+1] = u,v
+    if history:
+        return grid[::2],path[0],path[1]
+    return u,v
+
+def root(fun, bracket):
+    """Вычисляем число полных обращений к функции, включая концы отрезка."""
+    value,info = brentq(fun,*bracket,xtol=2e-14,full_output=True)
+    return value,info.function_calls
+```
+
+```{python}
+#| label: shoot-code
+def shoot(E, L=5., N=500):
+    u, v = propagate(E, -L, L, (0., 1.), N)
+    return u
+
+E_shot = [brentq(shoot, a, b) for a,b in brackets]
+print(f"E₀ = {E_shot[0]:.7f}    E₁ = {E_shot[1]:.7f}")
+```
+
+```{python}
+#| label: fig-shots
+#| fig-cap: 'Одинаковый старт слева. Справа цель одна, $\psi(L)=0$.'
+fig,ax=panel('$x$',r'$\psi(x)$',size=(8.6,5.15))
+L_demo=3.
+shot_demo=root(lambda e: shoot(e,L_demo,600),brackets[0])[0]
+x,u,v=propagate(np.array([shot_demo-.024,shot_demo,shot_demo+.024]),
+                -L_demo,L_demo,(0.,1.),600,history=True)
+u/=u[300,1]
+axis0(ax)
+ax.axvline(3.,ls=':',color=grey,lw=1.5)
+for i,c,name in [(0,red,'энергия ниже'),(2,blue,'энергия выше'),(1,ink,'уровень')]:
+    ax.plot(x,u[:,i],color=c,label=name,ls='--' if i==1 else '-',lw=3.0)
+ax.plot(-3,0,'o',color=ink,ms=9)
+ax.plot(3,0,'o',color=ink,ms=13,mfc='white',mew=2.3,zorder=6)
+ax.plot(3,0,'o',color=ink,ms=4,zorder=7)
+ax.annotate('цель',(2.98,0),(1.6,-.39),color=ink,fontsize=18,
+            arrowprops=dict(arrowstyle='->',color=ink,lw=1.4))
+ax.set(xlim=(-3.15,3.18),ylim=(-1.15,1.16),xticks=[-3,0,3],
+       xticklabels=['$-L$','$0$','$L$'])
+ax.legend(loc='lower left',ncol=1,fontsize=17)
+plt.show()
+
+```
+
+```{python}
+#| label: fig-scan
+#| fig-cap: 'Точки отмечают найденные корни на отрезке $[-5{,}8;-0{,}1]$.'
+eg = np.linspace(-5.8,-.1,540)
+def scan(E,L=5.,N=500):
+    # Положительный множитель убирает основную экспоненту, сохраняя нули.
+    return shoot(E,L,N)*np.exp(-2*L*np.sqrt(-E))
+fig,ax = panel('$E$',r'$e^{-2\kappa L}\psi(L)$')
+axis0(ax)
+ax.plot(eg,scan(eg),color=blue)
+for e in E_shot:
+    ax.plot(e,0,'o',color=red,ms=10,zorder=4)
+ax.set(xlim=(-5.8,-.1),ylim=(-.013,.018),xticks=[-5,-4,-3,-2,-1])
+ax.ticklabel_format(axis='y',style='sci',scilimits=(0,0))
+plt.show()
+```
+
+```{python}
+#| label: shoot-table
+shoot_rows = []
+for L in (3,4,5,6):
+    en = [root(lambda e: shoot(e,L,200*L),br)[0] for br in brackets]
+    shoot_rows.append([L,num(en[0],8),sci(abs(en[0]+4)),num(en[1],8),sci(abs(en[1]+1))])
+md_table(['$L$','$E_0$',r'$|E_0+4|$','$E_1$',r'$|E_1+1|$'],shoot_rows)
+```
+
+```{python}
+#| label: fig-unstable
+#| fig-cap: 'Ошибка в энергии всего $10^{-7}$ становится заметной на правом хвосте.'
+fig,ax = panel('$x$',r'$\psi$')
+x,u,v = propagate(np.array([-4.-1.e-7,-4.+1.e-7]),-10.,10.,(0.,1.),4000,history=True)
+u /= u[2000,:]
+axis0(ax)
+ax.plot(x,u[:,0],color=red,label='$E_0-10^{-7}$')
+ax.plot(x,u[:,1],color=blue,label='$E_0+10^{-7}$')
+ax.plot(x,1/np.cosh(x)**2,color=ink,ls='--',label='точно')
+ax.set(xlim=(-3,9.65),ylim=(-1.2,1.24),xticks=[-2,0,2,4,6,8])
+ax.legend(loc='lower left')
+plt.show()
+```
+
+<!-- ======================= 3. НЕВЯЗКА В ЦЕНТРЕ ======================= -->
+
+У симметричной ямы достаточно интегрировать от правого края $L$ к нулю.
+Из $\psi\propto e^{-\kappa x}$ следуют начальные данные $(1,-\kappa)$
+после выбора произвольного масштаба. В центре у чётной функции обнуляем
+производную, у нечётной — саму функцию. Обе невязки зависят от энергии.
+Слева восстанавливаем вторую половину отражением.
+
+```{python}
+#| label: centre
+def centre(E, odd, L=6., N=600):
+    k=np.sqrt(-np.asarray(E))
+    u,v=propagate(E,L,0.,(1.,-k),N)
+    return u if odd else v
+
+def bound_level(n,L=6.,N=600):
+    return root(lambda e:centre(e,odd=(n==1),L=L,N=N),brackets[n])
+
+E_centre=np.array([bound_level(n)[0] for n in (0,1)])
+print(f'Уровни на полуоси после отражения: {E_centre[0]:.10f}, {E_centre[1]:.10f}')
+```
+
+```{python}
+#| label: fig-parity
+#| fig-cap: 'Продолжение влево показано пунктиром.'
+fig,axes=plt.subplots(2,1,figsize=(8,5.3),sharex=True,gridspec_kw={'hspace':.13})
+r=np.linspace(0,4.2,361)
+for n,ax in enumerate(axes):
+    ax.axvspan(-4.2,0,color=grey,alpha=.07)
+    ax.axvline(0,color=grey,lw=1.3,ls=':')
+    axis0(ax)
+    ax.plot(r,psi_exact(r,n),lw=3.5,color=blue)
+    ax.plot(-r,psi_exact(-r,n),ls='--',color=grey,lw=2.7)
+    ax.plot(0,psi_exact(0,n),'o',ms=10,color=red)
+    ax.set(xlim=(-4.2,4.2),yticks=[],xticks=[-4,-2,0,2,4])
+axes[0].hlines(psi_exact(0,0),-1.08,1.08,color=red,ls='--',lw=2)
+axes[0].text(1.75,.65,'$v(0)=0$',fontsize=21,color=red)
+axes[0].set(ylim=(-.13,1.10),ylabel=r'$\psi_0$')
+axes[1].text(-3.82,.38,r'$\psi(0)=0$',fontsize=21,color=red)
+axes[1].set(ylim=(-.79,.79),ylabel=r'$\psi_1$',xlabel='$x$')
+plt.show()
+```
+
+```{python}
+#| label: fig-mismatch
+#| fig-cap: 'Обе невязки умножены на $e^{-\kappa L}>0$.'
+fig,axes=plt.subplots(2,1,figsize=(8.2,5.25),sharex=True,gridspec_kw={'hspace':.17})
+for n,ax in enumerate(axes):
+    y=centre(eg,odd=(n==1))*np.exp(-6*np.sqrt(-eg))
+    axis0(ax)
+    ax.plot(eg,y,color=blue,lw=3.1)
+    ax.plot(E_centre[n],0,'o',color=red,ms=11)
+    ax.set(xlim=(-5.8,-.1),xticks=[-5,-4,-3,-2,-1],yticks=[])
+    ax.set_ylabel(['$v(0)$',r'$\psi(0)$'][n])
+    ax.axvline(E_centre[n],color=red,ls=':',lw=1.5)
+    ax.text(.76 if n==0 else .06,.72,rf'$E_{n}={int(exact_E[n])}$',transform=ax.transAxes,
+            fontsize=21,color=red)
+axes[1].set_xlabel('$E$')
+plt.show()
+```
+
+```{python}
+#| label: fig-recovered
+#| fig-cap: 'Линии — точные решения. Точки — расчёт с восстановлением левой половины.'
+def mirrored(E,n,L=6.,N=600):
+    k=np.sqrt(-E)
+    r,u,v=propagate(E,L,0.,(1.,-k),N,history=True)
+    # Отражаем данные с правой половины, не дублируя точку нуль.
+    xx=np.r_[-r[:-1],r[::-1]]
+    uu=np.r_[(-1)**n*u[:-1],u[::-1]]
+    norm2=simpson(uu**2,x=xx)+(uu[0]**2+uu[-1]**2)/(2*k)
+    return xx,uu/np.sqrt(norm2)
+
+fig,ax=panel('$x$',r'$\psi(x)$')
+axis0(ax)
+for n,col in enumerate((green,red)):
+    x,u=mirrored(E_centre[n],n)
+    ax.plot(x,psi_exact(x,n),color=col,label=rf'$n={n}$')
+    ax.plot(x[::28],u[::28],'o',mfc='white',mec=col,mew=1.7,ms=7)
+ax.set(xlim=(-4,4),ylim=(-.75,1.02))
+ax.legend(loc='upper right')
+plt.show()
+```
+
+```{python}
+#| label: centre-table
+conv=[]
+for N in (60,120,240,480):
+    L=6.
+    e0,calls0=bound_level(0,L,N)
+    e1,calls1=bound_level(1,L,N)
+    wall=root(lambda e:shoot(e,L,2*N),brackets[1])[0]
+    conv.append([num(L/N,4),sci(abs(e0+4)),sci(abs(e1+1)),sci(abs(wall+1)),4*N*calls1])
+md_table(['$h$',r'$|E_0+4|$',r'$|E_1+1|$','Со стенками, ошибка $E_1$','Вызовов для $E_1$'],conv)
+```
+
+<!-- ======================= 4. ОДНОМЕРНОЕ РАССЕЯНИЕ ======================= -->
+
+Справа задаём единичную исходящую волну. На левой границе из значения и
+производной выделяем бегущие вправо и влево компоненты. Деление на
+коэффициент падающей волны восстанавливает нормировку по входящему потоку.
+
+```{python}
+#| label: fig-beam
+#| fig-cap: 'Пучок падает только слева.'
+fig,ax=panel('$x$','',size=(8,4.4))
+ax.fill_between(x_grid,.25*V(x_grid),0,color=blue,alpha=.12)
+ax.plot(x_grid,.25*V(x_grid),color=blue,lw=2)
+ax.axvline(-3.4,ls=':',lw=1.6,color=grey)
+ax.axvline(3.4,ls=':',lw=1.6,color=grey)
+for start,end,h,c,lab in [(-5,-1.3,1.52,blue,r'$e^{ikx}$'),
+                           (-1.3,-5,.40,red,r'$r\,e^{-ikx}$'),
+                           (1.3,5,1.52,green,r'$t\,e^{ikx}$')]:
+    arrow(ax,(start,h),(end,h),c,lw=3,scale=24)
+    ax.text((start+end)/2,h+.12,lab,ha='center',color=c,fontsize=25)
+ax.text(-1.85,-.59,'яма',fontsize=18,ha='right',color=grey)
+ax.set(xlim=(-5.4,5.4),ylim=(-1.73,2.4),xticks=[-3.4,0,3.4],
+       xticklabels=['$-L$','$0$','$L$'],yticks=[])
+plt.show()
+```
+
+```{python}
+#| label: transmit-code
+def scatter(k, depth=6., L=10., N=2000):
+    z = np.exp(1j*k*L)
+    u,v = propagate(k*k, L, -L, (z, 1j*k*z), N,
+                    lambda x: V(x, depth))
+    A = (u + v/(1j*k))*z/2
+    B = (u - v/(1j*k))/(2*z)
+    return B/A, 1/A
+```
+
+```{python}
+#| label: fig-no-reflection
+#| fig-cap: 'При $k=0{,}4$ амплитуда сохраняется, гребни сдвигаются.'
+fig,ax=panel('$x$',r'$\mathrm{Re}\,\psi$')
+x=np.linspace(-21,21,1600)
+k_beam=.4
+axis0(ax)
+ax.axvspan(-1.6,1.6,alpha=.1,color=grey)
+ax.plot(x,np.cos(k_beam*x),color=grey,ls='--',label='без ямы')
+ax.plot(x,plane_pt(x,k_beam).real,color=blue,label='с ямой')
+t_beam=(2-k_beam**2-3j*k_beam)/(2-k_beam**2+3j*k_beam)
+assert abs(np.angle(t_beam)+1.16)<.005
+x_peak=2*np.pi/k_beam
+x_shift=x_peak-np.angle(t_beam)/k_beam
+arrow(ax,(x_peak,1.13),(x_shift,1.13),red,style='<->',lw=1.8,scale=13)
+ax.set(xlim=(-21,21),ylim=(-1.25,1.68),xticks=[-20,-10,0,10,20],yticks=[-1,0,1])
+ax.legend(loc='upper center',ncol=2)
+plt.show()
+```
+
+```{python}
+#| label: fig-transmission
+#| fig-cap: 'Кривые рассчитаны по формуле, точки получены интегрированием справа налево.'
+def exact_T(k,depth):
+    lam = (np.sqrt(1+4*depth)-1)/2
+    return 1/(1+(np.sin(np.pi*lam)/np.sinh(np.pi*k))**2)
+
+fig,ax=panel('$E$','$T$')
+es=np.linspace(.002,1.2,501)
+samples=np.sort(np.r_[.005,.02,.045,.08,.16,np.linspace(.13,1.18,13)])
+for g,col in [(6.,blue),(3.75,red)]:
+    r,t=scatter(np.sqrt(samples),g)
+    ax.plot(es,exact_T(np.sqrt(es),g),color=col,label=rf'$g={g:g}$')
+    ax.plot(samples,abs(t)**2,'o',mfc='white',mec=col,mew=1.7,ms=8)
+ax.vlines(.16,0,1,color=grey,ls=':',lw=1.7)
+ax.plot(.16,exact_T(.4,3.75),'o',mfc=red,mec=red,ms=8)
+ax.annotate('72,3 %',(.16,exact_T(.4,3.75)),(.36,.52),color=red,fontsize=18,
+            arrowprops=dict(arrowstyle='->',color=red,lw=1.6))
+ax.set(xlim=(0,1.2),ylim=(-.02,1.10),xticks=[0,.3,.6,.9,1.2])
+ax.legend(loc='lower right')
+plt.show()
+```
+
+```{python}
+#| label: flux-table
+rows=[]
+for N in (250,500,1000,2000):
+    ktest=.4
+    r,t=scatter(ktest,3.75,N=N)
+    R,T=abs(r)**2,abs(t)**2
+    rows.append([N,num(R,7),num(T,7),sci(abs(T-exact_T(ktest,3.75))),
+                 sci(abs(1-R-T))])
+md_table(['Шагов','$R$','$T$',r'$|T-T_{\rm точн}|$',r'$|1-R-T|$'],rows)
+```
+
+<!-- ======================= 5. ТОТ ЖЕ ПРОФИЛЬ В ТРЁХ ИЗМЕРЕНИЯХ ======================= -->
+
+Для $s$-состояния $\psi=u(r)/(\sqrt{4\pi}\,r)$, $u(0)=0$.
+На полуоси подходит нечётное решение на прямой. Множитель $\sqrt{2}$
+восстанавливает единичную вероятность.
+
+```{python}
+#| label: fig-symmetry
+#| fig-cap: 'Одинаковый профиль вдоль диаметра. Справа показан срез через центр сферической ямы.'
+fig,(left,right)=plt.subplots(1,2,figsize=(9,4.7),gridspec_kw={'width_ratios':[1.1,1.]})
+x=np.linspace(-3,3,331)
+left.plot(x,V(x),color=blue,lw=3)
+left.fill_between(x,V(x),0,color=blue,alpha=.14)
+left.set(xlabel='$x$',xticks=[-2,0,2],yticks=[-6,-3,0],xlim=(-3,3),ylim=(-6.3,.3))
+xx,yy=np.meshgrid(x,x)
+val=-V(np.hypot(xx,yy))
+right.imshow(val,origin='lower',extent=(-3,3,-3,3),cmap='Blues',vmin=0,vmax=6)
+right.contour(x,x,val,levels=[.4,1.5,4],colors=['#86abce','#5788b0','white'],linewidths=1.3)
+right.plot([-3,3],[0,0],ls='--',color=red,lw=2.)
+right.set(xticks=[-2,0,2],yticks=[-2,0,2],xlabel='$x$',ylabel='$z$')
+left.set_title('Прямая',fontsize=21)
+right.set_title('Сечение $y=0$',fontsize=21)
+fig.subplots_adjust(wspace=.38)
+plt.show()
+```
+
+```{python}
+#| label: radial-code
+def centre(E, L=6., N=600):
+    u,v = propagate(E, L, 0., (1.,-np.sqrt(-E)), N)
+    return u
+
+E_rad = brentq(centre, -1.5, -0.55)
+print(f"E = {E_rad:.9f}")
+```
+
+```{python}
+#| label: fig-odd
+#| fig-cap: 'В центре должно выполняться $u(0)=0$.'
+fig,ax=panel('$x$ или $r$','')
+axis0(ax)
+ax.axvspan(-4.3,0,color=grey,alpha=.12)
+ax.axvline(0,color=grey,lw=1.5)
+ax.plot(x_grid,psi_exact(x_grid,0),color=grey,ls='--',label='чётное')
+ax.plot(x_grid,psi_exact(x_grid,1),color=blue,label='нечётное')
+ax.plot(0,0,'o',color=blue,ms=11)
+ax.plot(0,psi_exact(0,0),'x',color=red,ms=13,mew=3)
+ax.text(1.23,-.52,'полуось',color=blue,fontsize=20)
+ax.set(xlim=(-4.3,4.3),ylim=(-.78,1.03),xticks=[-4,-2,0,2,4])
+ax.legend(loc='upper right',fontsize=16)
+plt.show()
+```
+
+```{python}
+#| label: fig-radial
+#| fig-cap: 'Точки — стрельба, линия — точное решение.'
+def u_ref(r):
+    return np.sqrt(2)*psi_exact(r,1)
+
+r,u,v=propagate(E_rad,6.,0.,(1.,-np.sqrt(-E_rad)),600,history=True)
+r,u=r[::-1],u[::-1]
+u=u/np.sqrt(simpson(u*u,x=r)+u[-1]**2/(2*np.sqrt(-E_rad)))
+radial_error=max(abs(u-u_ref(r)))
+fig,ax=panel('$r$',r'$|u(r)|^2$')
+ax.plot(r,u_ref(r)**2,color=ink,label='точно')
+ax.plot(r[::18],u[::18]**2,'o',mfc='white',mec=blue,mew=2,ms=8,label='численно')
+ax.set(xlim=(0,5),ylim=(0,.84),xticks=np.arange(6))
+ax.legend(loc='upper right')
+plt.show()
+```
+
+```{python}
+#| label: fig-shell
+#| fig-cap: 'Чем больше радиус, тем больше объём слоя той же толщины.'
+fig, ax = panel(size=(8, 5))
+ax.set_aspect('equal')
+for r in [.74, 1.66]:
+    ax.add_patch(Wedge((0,0),r+.18,0,360,width=.18,fc=blue,alpha=.27))
+    for radius in (r,r+.18):
+        ax.add_patch(Circle((0,0),radius,fill=False,color=blue,lw=1.7))
+ax.plot(0,0,'o',color=ink)
+arrow(ax,(0,0),(1.66,0),style='<->')
+ax.text(1.16,.11,'$r$',ha='center',fontsize=27)
+ax.annotate('$dr$',(1.75,0),(2.18,.72),fontsize=27,color=blue,
+            arrowprops=dict(arrowstyle='->',color=blue,lw=2))
+ax.text(2.16,-.6,'$4\\pi r^2$',color=blue,fontsize=28)
+ax.text(2.16,-1.03,'площадь',color=blue,fontsize=19)
+ax.set(xlim=(-2,4.1),ylim=(-2,2))
+ax.axis('off')
+plt.show()
+```
+
+<!-- ======================= 6. ВАРИАЦИОННЫЙ ПРИНЦИП ======================= -->
+
+**Задача 1. Проверка на исходной сферической яме.** Для вещественной пробной
+функции $\phi(r)$ вычисляем среднюю энергию целиком, не выводя
+отдельных аналитических формул для слагаемых. После интегрирования по частям
+
+$$
+\mathcal E[\phi]=
+\frac{\int_0^\infty r^2[(d\phi/dr)^2+V(r)\phi^2]\,dr}
+     {\int_0^\infty r^2\phi^2\,dr}.
+$$
+
+Нормировочный множитель и $4\pi$ сокращаются. Вся процедура одинакова
+для гауссианы, экспоненты и гиперболического секанса.
+Возьмём квадратуру Гаусса — Лежандра на полуоси после отображения
+$r=(1+y)/(1-y)$, $-1<y<1$. При каждом изменении ширины пересчитываем
+подынтегральные функции на тех же узлах. Сравнение с независимой адаптивной
+квадратурой приведено в конце.
+
+```{python}
+#| label: trial-energies
+def radial_grid(order=144):
+    y,w=roots_legendre(order)
+    r=(1+y)/(1-y)
+    return r,w*2*r**2/(1-y)**2
+
+def trial(r,b,kind):
+    # Возвращаем значение и радиальную производную. Норма не нужна.
+    if kind=='exp':
+        u=np.exp(-r/b)
+        return u,-u/b
+    if kind=='gauss':
+        u=np.exp(-.5*(r/b)**2)
+        return u,-r*u/b**2
+    if kind=='sech':
+        z=np.exp(-r/b)
+        u=2*z/(1+z*z)
+        return u,-u*np.tanh(r/b)/b
+    raise ValueError('Выберите exp, gauss или sech')
+
+r_nodes, w_nodes = radial_grid()
+```
+
+```{python}
+#| label: functional
+def expectation(b, kind):
+    r,w = r_nodes, w_nodes
+    f,df = trial(r,b,kind)
+    return np.sum(w*(df**2 + V(r)*f**2)) / np.sum(w*f**2)
+```
+
+```{python}
+#| label: var-code
+def best_width(kind):
+    return minimize_scalar(expectation, args=(kind,),
+                           bounds=(.3,3.), method='bounded')
+
+families = ['gauss','exp','sech']
+results = [best_width(kind) for kind in families]
+gauss_fit, exp_fit, sech_fit = results
+names = ['гауссиана','экспонента',r'$1/\cosh$']
+for name,fit in zip(names,results):
+    print(name, f'ширина {fit.x:.6f}, энергия {fit.fun:.9f}')
+```
+
+```{python}
+#| label: fig-minimum
+#| fig-cap: 'У каждого семейства свой минимум. Пунктир отмечает точную энергию.'
+fig,ax=panel('$b$',r'$\mathcal{E}$')
+bb=np.linspace(.52,2.4,240)
+for kind,col,label,res in zip(families,[blue,red,green],names,results):
+    ax.plot(bb,[expectation(b,kind) for b in bb],label=label,color=col)
+    ax.plot(res.x,res.fun,'o',color=col,ms=10)
+ax.axhline(-1,color=ink,ls='--',lw=2)
+ax.set(xlim=(.5,2.4),ylim=(-1.08,.24),xticks=[.5,1,1.5,2])
+ax.legend(loc='upper right',fontsize=18)
+plt.show()
+```
+
+```{python}
+#| label: var-table
+md_table(['Форма',r'$b_*$',r'$\mathcal{E}_{\min}$','Ошибка энергии'],
+         [[lab,num(fit.x,4),num(fit.fun,6),num(fit.fun+1,6)]
+          for lab,fit in zip([r'$e^{-r^2/(2b^2)}$',r'$e^{-r/b}$',r'$1/\cosh(r/b)$'],results)])
+```
+
+```{python}
+#| label: fig-fit
+#| fig-cap: 'Плотности по радиусу при оптимальной ширине каждой пробной волны.'
+def trial_u(r,b,kind):
+    norm=np.sqrt(np.sum(w_nodes*trial(r_nodes,b,kind)[0]**2))
+    return r*trial(r,b,kind)[0]/norm
+
+fig,ax=panel('$r$',r'$|u(r)|^2$')
+r_fit=np.linspace(0,5,500)
+ax.plot(r_fit,u_ref(r_fit)**2,color=ink,label='точно',lw=3.6)
+for kind,fit,col,lab,ls in zip(families,results,[blue,red,green],names,['--',':','-.']):
+    ax.plot(r_fit,trial_u(r_fit,fit.x,kind)**2,color=col,label=lab,ls=ls)
+ax.set(xlim=(0,4.4),ylim=(0,1.0))
+ax.legend(loc='upper right',fontsize=17)
+plt.show()
+```
+
+Следующий шаг — линейная комбинация гауссиан $G_i$. Минимизируем
+отношение $c^\mathsf{T}Hc/(c^\mathsf{T}Sc)$ по коэффициентам при
+фиксированных ширинах. Обе матрицы собираем на той же сетке.
+Условие стационарности имеет вид $Hc=\mathcal E Sc$.
+
+```{python}
+#| label: ritz
+def ritz(widths,order=144):
+    r,w=radial_grid(order)
+    G,dG=trial(r[:,None],np.asarray(widths)[None,:],'gauss')
+    S=G.T @ (w[:,None]*G)
+    H=dG.T @ (w[:,None]*dG) + G.T @ ((w*V(r))[:,None]*G)
+    values,C=eigh(H,S)
+    return values[0],C[:,0],np.linalg.cond(S)
+
+s_opt=gauss_fit.x
+widths=s_opt*2.**np.array([0,1,-.5,.5,-1,1.5])
+estimates=[ritz(widths[:n])[0] for n in range(1,len(widths)+1)]
+```
+
+```{python}
+#| label: ritz-table
+rows=[]
+for n in (1,2,4,6):
+    e=estimates[n-1]
+    rows.append([n,num(e,7),sci(e+1)])
+md_table(['Число гауссиан',r'$\mathcal{E}_{\min}$',r'$\mathcal{E}_{\min}-E_0$'],rows)
+```
+
+```{python}
+#| label: fig-ritz
+#| fig-cap: 'По вертикали логарифмическая шкала.'
+fig,ax=panel('Число гауссиан',r'$\mathcal{E}_{\min}-E_0$')
+ax.semilogy(range(1,7),np.array(estimates)+1,'o-',color=blue,ms=10)
+ax.set(xticks=range(1,7),ylim=(1.e-7,.3))
+ax.grid(axis='y',color='0.88',lw=.8)
+plt.show()
+```
+
+**Задача 2. Растянутая яма.** Только теперь меняем сам потенциал.
+Возьмём пробную волну с поперечной шириной $b$ и продольной $c$.
+В координатах $(x/b,y/b,z/c)$ её квадрат пропорционален
+$\exp(-t^2)$, где $t$ — радиус в этих координатах.
+Обозначим через $\mu$ косинус угла с продольной осью.
+Числитель и знаменатель функционала считаем двумерной квадратурой.
+Постоянные множители сокращаются. Из-за веса $e^{-t^2}$ достаточно $0\le t\le8$.
+
+```{python}
+#| label: deformed
+def ellipsoid_energy(order=64,stretch=2.):
+    nodes,weights=roots_legendre(order)
+    mu=nodes[None,:]
+    t=4*(1+nodes[:,None])
+    w=(weights[:,None]*weights[None,:])*t*t*np.exp(-t*t)
+    w=w/np.sum(w)
+    def energy(b,c):
+        d=t*np.sqrt(b*b*(1-mu**2)+(c*mu/stretch)**2)
+        grad_ratio=t*t*((1-mu**2)/b**2+mu**2/c**2)
+        return np.sum(w*(grad_ratio+V(d)))
+    return energy
+
+deform_E=ellipsoid_energy()
+round_fit=minimize_scalar(lambda b:deform_E(b,b),bounds=(.4,2.8),method='bounded')
+def optimize_ellipsoid(fun):
+    return minimize(lambda z:fun(*z),[1.,1.5],method='L-BFGS-B',
+                    bounds=[(.35,3.)]*2,tol=2e-12)
+ell_fit=optimize_ellipsoid(deform_E)
+assert ell_fit.success
+print('Сферическая пробная функция',round_fit.x,round_fit.fun)
+print('Независимые ширины',ell_fit.x,ell_fit.fun)
+```
+
+```{python}
+#| label: fig-deformed
+#| fig-cap: 'Срез ямы и контуры равной плотности.'
+from matplotlib.patches import Ellipse
+fig,ax=panel('$x$','$z$',size=(8.3,4.8))
+x,z=np.meshgrid(np.linspace(-5.4,5.4,510),np.linspace(-3.1,3.1,360))
+ax.imshow(-V(np.sqrt(x*x+z*z/4)),extent=(-5.4,5.4,-3.1,3.1),origin='lower',
+          vmin=0,vmax=6,cmap='Blues')
+s=round_fit.x
+bfit,cfit=ell_fit.x
+for b,c,col,style,lab in [(s,s,'#f8cb55','--','сфера'),(bfit,cfit,'white','-','эллипсоид')]:
+    ax.add_patch(Ellipse((0,0),2*b,2*c,fc='none',ec=col,lw=3.1,ls=style))
+ax.annotate('сфера',(-s,0),(-3.9,.7),fontsize=18,
+            arrowprops=dict(arrowstyle='->',lw=1.6))
+ax.annotate('эллипсоид',(0,cfit),(.93,2.25),fontsize=17,
+            arrowprops=dict(arrowstyle='->',lw=1.6))
+ax.set(xticks=[-4,-2,0,2,4],yticks=[-2,0,2])
+plt.show()
+```
+
+```{python}
+#| label: fig-valley
+#| fig-cap: 'На пунктире ширины равны. Разрешив им отличаться, опускаемся ниже.'
+B,C=np.meshgrid(np.linspace(.73,1.48,88),np.linspace(.79,2.08,95))
+small_grid=ellipsoid_energy(30)
+Z=np.vectorize(small_grid)(B,C)
+fig,ax=panel('$b$','$c$')
+cs=ax.contour(B,C,Z,colors=blue,linewidths=1.6,
+              levels=ell_fit.fun+np.array([.008,.03,.075,.15,.25,.4,.6]))
+ax.clabel(cs,fmt='%.2f',fontsize=14)
+ax.plot([.7,1.5],[.7,1.5],'--',color=grey,lw=2)
+ax.plot(s,s,'o',ms=12,color=ink)
+ax.plot(bfit,cfit,'*',ms=22,color=red)
+arrow(ax,(s,s+.02),(bfit,cfit-.03),red,scale=18,lw=1.8)
+ax.set(xlim=(.73,1.48),ylim=(.79,2.08))
+plt.show()
+```
+
+<!-- ======================= 7. ПАРЦИАЛЬНЫЕ ВОЛНЫ ======================= -->
+
+Сферическая яма имеет радиус 1, глубину $g=19$. На границе делаем сшивку.
+Шаги RK4 заканчиваются на **внутренней** стороне скачка. Величина $u_\ell$
+и её производная непрерывны. Внешнее решение строим точно, поэтому
+вторую сетку до большого радиуса строить не нужно.
+
+```{python}
+#| label: fig-square
+#| fig-cap: 'У прямоугольной ямы есть точная граница. За ней потенциал равен нулю.'
+depth3=19.
+fig,ax=panel('$r$','Энергия')
+ax.fill_between([0,1],-depth3,0,color=blue,alpha=.13)
+ax.plot([0,1,1,2.4],[-depth3,-depth3,0,0],color=blue,lw=3)
+ax.plot([0,2.4],[2,2],color=red,ls='--',lw=2)
+ax.text(1.34,2.53,'$E=k^2$',color=red,fontsize=23)
+ax.text(.5,-11,'$V=-19$',color=blue,ha='center',fontsize=22)
+ax.text(1.66,-3.3,'$V=0$',ha='center',color=blue)
+ax.set(xlim=(0,2.4),ylim=(-21,5),xticks=[0,1,2],yticks=[-19,-10,0])
+plt.show()
+```
+
+```{python}
+#| label: fig-detector
+#| fig-cap: 'Угол отсчитываем от оси пучка.'
+fig, ax = panel(size=(8, 5))
+ax.set_aspect('equal')
+for y in [-.94,-.47,0,.47,.94]:
+    arrow(ax,(-3.2,y),(-.86,y),blue,scale=20,lw=2.3)
+ax.text(-3.17,1.28,'пучок',fontsize=22,color=blue)
+for r in np.linspace(.06,.68,20):
+    ax.add_patch(Circle((0,0),r,color=blue,alpha=.075,lw=0))
+ax.plot(0,0,'o',ms=8,color=ink)
+arrow(ax,(0,0),(3.25,0),grey,scale=16,lw=1.6)
+ax.text(3.35,-.10,'$z$')
+a = np.pi/4
+pt = lambda t,d: (d*np.cos(t),d*np.sin(t))
+for radius in [1.32,1.95,2.58]:
+    ax.add_patch(Arc((0,0),2*radius,2*radius,theta1=-32,theta2=87,
+                     lw=1.6,color=grey,alpha=.52))
+ax.add_patch(Wedge((0,0),2.86,39,51,color=red,alpha=.13))
+ax.add_patch(Wedge((0,0),3.,39,51,width=.18,color=red))
+arrow(ax,(0,0),pt(a,2.8),red,lw=2.6)
+ax.add_patch(Arc((0,0),1.9,1.9,theta1=0,theta2=45,color=ink,lw=2))
+ax.text(1.02,.16,r'$\theta$',fontsize=26)
+ax.text(2.48,1.5,r'$d\Omega$',fontsize=25,color=red)
+ax.text(-.18,-.93,'яма',ha='center',color=blue,fontsize=21)
+ax.text(1.32,2.65,'детектор',color=red,fontsize=20)
+ax.set(xlim=(-3.3,3.6),ylim=(-1.5,3.1))
+ax.axis('off')
+plt.show()
+```
+
+```{python}
+#| label: fig-legendre
+#| fig-cap: 'Цвет показывает знак угловой функции, радиус лепестка равен её модулю.'
+fig, axes = plt.subplots(1,3,figsize=(10,4.2))
+t = np.linspace(0,2*np.pi,1501)
+for ell,ax,name in zip(range(3),axes,'spd'):
+    P = eval_legendre(ell,np.cos(t))
+    ax.set_aspect('equal')
+    for mask,color in [(P>=0,blue),(P<0,red)]:
+        w = np.where(mask,abs(P),0)
+        ax.fill(w*np.cos(t),w*np.sin(t),color=color,alpha=.77)
+    arrow(ax,(-1.16,0),(1.24,0),ink,scale=15,lw=1.3)
+    ax.text(1.12,.13,'$z$',fontsize=24)
+    ax.text(0,-1.43,'$'+name+rf'$,  $\ell={ell}$',ha='center',fontsize=26)
+    ax.set(xlim=(-1.25,1.36),ylim=(-1.6,1.22))
+    ax.axis('off')
+fig.text(.37,.91,'+',color=blue,fontsize=32)
+fig.text(.57,.91,'−',color=red,fontsize=32)
+plt.show()
+```
+
+```{python}
+#| label: fig-plane
+#| fig-cap: 'Плоская волна при $kr=4$.'
+fig, ax = panel(r'$\theta$ (градусы)',r'$\mathrm{Re}\,\psi$')
+angles = np.linspace(0,180,501)
+mu = np.cos(np.deg2rad(angles))
+ax.plot(angles,np.cos(4*mu),color=ink,lw=4,label='точно')
+for L,c,ls in [(2,red,':'),(4,green,'-.'),(6,blue,'--')]:
+    wave = sum((2*l+1)*(1j**l)*spherical_jn(l,4)*eval_legendre(l,mu)
+               for l in range(L+1))
+    ax.plot(angles,wave.real,ls=ls,color=c,label=rf'$L={L}$')
+axis0(ax)
+ax.set(xlim=(0,180),ylim=(-1.5,2.1),xticks=[0,45,90,135,180],yticks=[-1,0,1])
+ax.legend(loc='upper center',ncol=2,fontsize=18)
+plt.show()
+```
+
+Регулярная ветвь у нуля $u_\ell\sim r^{\ell+1}$ задаёт отношение
+$u_\ell/(du_\ell/dr)\sim r/(\ell+1)$. При $\ell=0$ стартуем с той же
+малой положительной точки, чтобы одновременно обновлять все волны.
+Величина $N$ задаёт $h=1/N$. Между $r=h$ и $r=1$ остаётся $N-1$ шагов.
+Начальный масштаб произволен. Сферические функции $J=kr\,j_\ell(kr)$
+и $Y=kr\,y_\ell(kr)$ имеют вронскиан $k$ по $r$.
+
+```{python}
+#| label: exterior
+def free_pair(fun,ell,k,r=1.):
+    """Функция kr*f_l(kr) и её производная по радиусу."""
+    z=k*r
+    f=fun(ell,z)
+    return z*f,k*(f+z*fun(ell,z,derivative=True))
+
+def inside(E,ell,g,N,history=False):
+    h=1./N
+    W=lambda r: ell*(ell+1)/r[:,None,None]**2-g
+    return propagate(E,h,1.,(h/(ell+1),1.),N-1,W,history)
+
+```
+
+```{python}
+#| label: match-code
+def matched(E,ell,u,v):
+    k=np.sqrt(E)
+    J,dJ=free_pair(spherical_jn,ell,k)
+    Y,dY=free_pair(spherical_yn,ell,k)
+    A = (u*dY - v*Y)/k
+    B = (v*J - u*dJ)/k
+    return np.arctan2(-B, A), np.hypot(A, B)
+```
+
+```{python}
+#| label: partial-code
+def phases(energies, L=6, N=400, g=19.):
+    E = np.atleast_1d(energies)[None, :]
+    ell = np.arange(L+1)[:, None]
+    u,v = inside(E, ell, g, N)
+    delta, C = matched(E, ell, u, v)
+    return delta
+
+```
+
+```{python}
+#| label: sum-code
+def cross_sections(E, delta):
+    ell = np.arange(len(delta))[:, None]
+    return 4*np.pi/E * (2*ell+1)*np.sin(delta)**2
+```
+
+```{python}
+#| label: energy-scan
+def exact_phases(energies,L=6,g=19.):
+    """Эталон. Внутри волна пропорциональна qr*j_l(qr)."""
+    E=np.atleast_1d(energies)[None,:]
+    ell=np.arange(L+1)[:,None]
+    u,v=free_pair(spherical_jn,ell,np.sqrt(E+g))
+    return matched(E,ell,u,v)[0]
+
+def amplitude(E,mu,delta):
+    k=np.sqrt(E)
+    return sum((2*l+1)*np.exp(1j*d)*np.sin(d)*eval_legendre(l,mu)/k
+               for l,d in enumerate(delta))
+
+# Все графики сечений получены интегрированием. Аналитика только для проверок.
+energies=np.linspace(.05,1.5,1451)
+D=phases(energies)
+pieces=cross_sections(energies,D)
+total=pieces.sum(axis=0)
+d_cont=.5*np.unwrap(2*D[2])   # период фазы — pi
+def d_phase(E,N=400):
+    return phases(E,L=2,N=N)[2,0]
+def sigma(E,N=400):
+    return cross_sections(E,phases(E,N=N))[:,0].sum()
+def peak_energy(N=400):
+    return minimize_scalar(lambda e:-sigma(e,N),method='bounded',
+                           bounds=(.56,.79),options={'xatol':1.e-10}).x
+
+ep=peak_energy()
+er=brentq(lambda e:np.cos(d_phase(e)),.58,.77)
+smax=sigma(ep)
+fraction=cross_sections(ep,phases(ep))[2,0]/smax
+print(f'Пик при E = {ep:.7f}, σ/π = {smax/np.pi:.5f}, доля d = {fraction:.5f}')
+print(f'Фаза d-волны проходит через π/2 при E = {er:.7f}.')
+```
+
+```{python}
+#| label: fig-shift
+#| fig-cap: 'Для $s$-волны при $E=1$ положение узла даёт фазовый сдвиг.'
+k=1.
+d0=phases(k*k)[0,0]
+da=(d0+np.pi/2)%np.pi-np.pi/2
+fig,ax=panel('$r$',r'$u_0$')
+x=np.linspace(1.,11.,600)
+axis0(ax)
+ax.plot(x,np.sin(x),color=grey,ls='--',label='без ямы')
+ax.plot(x,np.sin(x+da),color=blue,label='с ямой')
+for xc in [2*np.pi-da,2*np.pi]:
+    ax.plot([xc,xc],[0,1.32],ls=':',color=red,lw=1.6)
+arrow(ax,(2*np.pi-da,1.2),(2*np.pi,1.2),red,style='<->',lw=1.7,scale=13)
+ax.text(2*np.pi-da/2,1.38,r'$|\delta_0|/k$',color=red,ha='center',fontsize=21)
+ax.set(xlim=(1,11),ylim=(-1.19,1.94),xticks=[1,3,5,7,9,11],yticks=[-1,0,1])
+ax.legend(loc='upper left',fontsize=17)
+plt.show()
+```
+
+```{python}
+#| label: fig-join-radial
+#| fig-cap: 'При $E=0{,}6$ склеены внутреннее решение и свободная $d$-волна.'
+def channel(E,ell,N=500):
+    x,u,v=inside(np.array([[E]]),np.array([[ell]]),depth3,N,history=True)
+    u,v=u[:,0,0],v[:,0,0]
+    phase,C=matched(E,ell,u[-1],v[-1])
+    return x,u/C,v/C,phase
+
+xx,uu,vv,d=channel(.6,2)
+rr=np.linspace(1,3.8,400)
+J,dJ=free_pair(spherical_jn,2,np.sqrt(.6),rr)
+Y,dY=free_pair(spherical_yn,2,np.sqrt(.6),rr)
+ext=J*np.cos(d)-Y*np.sin(d)
+fig,ax=panel('$r$',r'$u_2$')
+ax.axvspan(0,1,color=blue,alpha=.08)
+ax.axvline(1,color=grey,ls=':',lw=1.8)
+ax.plot(xx,uu,color=blue,label='RK4 внутри')
+ax.plot(rr,ext,color=red,label='внешняя волна')
+t=np.linspace(-.19,.25,60)
+ax.plot(1+t,uu[-1]+vv[-1]*t,ls='--',color=ink,lw=2.2)
+ax.plot(1,uu[-1],'o',ms=9,color=ink)
+ax.set(xlim=(0,3.8),ylim=(0,1.2*max(uu)),xticks=[0,1,2,3])
+ax.legend(loc='upper right',fontsize=17)
+plt.show()
+```
+
+```{python}
+#| label: fig-total
+#| fig-cap: 'Глубина и радиус ямы фиксированы. Меняем энергию падающих частиц.'
+fig,ax=panel('$E$',r'$\sigma/\pi$')
+ax.plot(energies,total/np.pi,color=blue)
+ax.plot(ep,smax/np.pi,'o',color=red,ms=11)
+ax.annotate(r'$E_{\max}\approx 0.668$',(ep,smax/np.pi),(.86,26.8),
+            color=red,fontsize=23,arrowprops=dict(arrowstyle='->',color=red,lw=1.6))
+ax.set(xlim=(.05,1.5),ylim=(0,34),xticks=[.2,.4,.6,.8,1.,1.2,1.4])
+plt.show()
+```
+
+```{python}
+#| label: fig-partials
+#| fig-cap: 'Около максимума почти всё сечение даёт одна парциальная волна.'
+fig,ax=panel('$E$',r'$\sigma_\ell/\pi$')
+for l,col,ls in [(0,blue,'--'),(1,green,'-.'),(2,red,'-')]:
+    ax.semilogy(energies,pieces[l]/np.pi,color=col,ls=ls,label=['$s$','$p$','$d$'][l])
+ax.set(xlim=(.15,1.4),ylim=(.015,54),xticks=[.2,.4,.6,.8,1.,1.2,1.4])
+ax.legend(loc='upper right')
+plt.show()
+```
+
+```{python}
+#| label: fig-res-phase
+#| fig-cap: 'Фаза проходит через $\pi/2$ вблизи пика полного сечения.'
+fig,ax=panel('$E$',r'$\delta_2$')
+ax.axhline(.5,lw=1.5,color=grey,ls='--')
+ax.axvline(er,lw=1.5,color=grey,ls=':')
+ax.plot(energies,d_cont/np.pi,color=blue)
+ax.plot(er,.5,'o',color=red,ms=11)
+ax.set(xlim=(.42,.97),ylim=(-.02,1.02),yticks=[0,.25,.5,.75,1],
+       yticklabels=['$0$',r'$\pi/4$',r'$\pi/2$',r'$3\pi/4$',r'$\pi$'])
+plt.show()
+```
+
+```{python}
+#| label: fig-barrier
+#| fig-cap: 'Между ямой и свободным движением есть область с $V_{\rm eff}>E$.'
+fig,ax=panel('$r$',r'$V_{\mathrm{eff}}$')
+r1=np.linspace(.35,1,401)
+r2=np.linspace(1,4.4,401)
+outer=np.sqrt(6/er)
+ax.plot(np.r_[r1,r2],np.r_[6/r1**2-depth3,6/r2**2],color=blue)
+ax.axhline(er,color=red,ls='--',lw=2)
+ax.fill_between(r2,6/r2**2,er,where=r2<outer,alpha=.24,color=red)
+ax.fill_between(r1,6/r1**2-depth3,er,where=6/r1**2-depth3<er,color=blue,alpha=.18)
+ax.text(1.25,5.25,'барьер',color=red,fontsize=19)
+ax.text(3.21,1.35,'$E_r$',color=red)
+ax.annotate('яма',(.87,-5.7),(1.6,-7.3),color=blue,fontsize=20,
+            arrowprops=dict(arrowstyle='->',color=blue,lw=1.6))
+ax.set(xlim=(.27,4.4),ylim=(-14.5,8.2),xticks=[1,2,3,4],yticks=[-12,-6,0,6])
+plt.show()
+```
+
+```{python}
+#| label: fig-inside
+#| fig-cap: 'Внешняя амплитуда одинакова. На резонансе волна внутри ямы усиливается.'
+fig,ax=panel('$r$',r'$|u_2|^2$')
+for E,c,name in [(er,red,'на резонансе'),(.48,blue,'$E=0.48$')]:
+    r,u,v,d=channel(E,2)
+    xx=np.linspace(1.,4.,350)
+    J,_=free_pair(spherical_jn,2,np.sqrt(E),xx)
+    Y,_=free_pair(spherical_yn,2,np.sqrt(E),xx)
+    ext=J*np.cos(d)-Y*np.sin(d)
+    ax.plot(np.r_[r,xx],np.r_[u,ext]**2,color=c,label=name)
+ax.axvspan(0,1,color=blue,alpha=.09)
+ax.axvline(1,color=grey,ls=':',lw=1.5)
+ax.set(xlim=(0,4),xticks=[0,1,2,3,4],ylim=(0,None))
+ax.legend(loc='upper right',fontsize=17)
+plt.show()
+```
+
+```{python}
+#| label: fig-angular
+#| fig-cap: 'При $E_r$ минимумы близки к нулям $P_2(\cos\theta)$.'
+angles=np.linspace(0,180,501)
+mu=np.cos(np.deg2rad(angles))
+d=phases(er)[:,0]
+full=abs(amplitude(er,mu,d))**2
+only_d=abs(5*np.sin(d[2])*eval_legendre(2,mu)/np.sqrt(er))**2
+fig,ax=panel(r'$\theta$ (градусы)',r'$d\sigma/d\Omega$')
+ax.plot(angles,full,color=blue,label='все волны')
+ax.plot(angles,only_d,color=red,ls='--',label='только $d$')
+ax.set(xlim=(0,180),ylim=(0,max(full)*1.1),xticks=[0,45,90,135,180])
+ax.legend(loc='upper center',fontsize=17)
+plt.show()
+```
+
+```{python}
+#| label: verify-resonance
+def analytic_total(e,L=9):
+    return cross_sections(e,exact_phases(e,L=L))[:,0].sum()
+
+energies_test=np.array([.15,.42,.6,ep,er,.8,1.,1.4])
+resrows=[]
+for N in (50,100,200,400):
+    de=phases(energies_test,N=N)
+    da=exact_phases(energies_test)
+    epeak=peak_energy(N)
+    resrows.append([N,sci(np.max(abs(np.sin(de-da)))),num(epeak,7),
+                    num(sigma(epeak,N)/np.pi,6)])
+md_table(['$N$',r'$\max|\sin(\delta_\ell-\delta_\ell^{\rm точн})|$',
+          r'$E_{\max}$',r'$\sigma_{\max}/\pi$'],resrows)
+```
+
+```{python}
+#| label: verify-sum
+rows=[]
+for en in (0.3,ep,1.4):
+    p=cross_sections(en,phases(en,L=8))[:,0]
+    rows.append([num(en,5)]+[num(val,6) for val in (np.cumsum(p)/np.pi)[[0,1,2,3,6,8]]])
+md_table(['$E$']+['$L='+str(index)+'$' for index in (0,1,2,3,6,8)],rows)
+```
+
+<!-- ======================= НЕЗАВИСИМЫЕ ПРОВЕРКИ ======================= -->
+
+```{python}
+#| label: checks
+# 1. Аналитические состояния, чётность, стенка и нормировка.
+for n in (0,1):
+    norm=quad(lambda x:psi_exact(x,n)**2,-35.,35.,epsabs=1e-12)[0]
+    assert abs(norm-1)<1e-10
+    e=E_centre[n]
+    xx,uu=mirrored(e,n)
+    assert abs(e-exact_E[n])<1e-8
+    assert np.max(abs(uu-psi_exact(xx,n)))<3.e-7
+    assert abs(E_centre[n]-exact_E[n])<abs(E_shot[n]-exact_E[n])
+assert abs(E_rad+1.)<2e-8 and radial_error<3.e-7
+# 2. Независимые формулы прохождения и фазы, сохранение потока.
+for g in (6.,3.75):
+    ks=np.array([.15,.4,.8,1.,1.5])
+    refl,tr=scatter(ks,g,L=14,N=5600)
+    assert max(abs(1.-abs(refl)**2-abs(tr)**2))<1e-8
+    assert max(abs(abs(tr)**2-exact_T(ks,g)))<1e-8
+    if g==6.:
+        assert max(abs(tr-(2-ks**2-3j*ks)/(2-ks**2+3j*ks)))<2e-8
+# 3. Независимая адаптивная квадратура для проверки вариационного расчёта.
+for model,res in zip(families,results):
+    def integrand(r):
+        f,df=trial(r,res.x,model)
+        return r**2*np.array([df**2+V(r)*f**2,f**2])
+    integrals,_=quad_vec(integrand,0.,np.inf,epsabs=1.e-12,epsrel=1.e-12)
+    assert abs(integrals[0]/integrals[1]-res.fun)<1e-9 and res.fun>=-1.
+assert abs(ritz(widths,240)[0]-estimates[-1])<2.e-10
+assert np.all(np.diff(estimates)<0) and min(estimates)>-1.
+assert 0 < 1+estimates[5] < 1e-6
+assert abs(estimates[0]-gauss_fit.fun)<1e-11
+assert abs(ellipsoid_energy(stretch=1.)(s_opt,s_opt)-gauss_fit.fun)<1e-10
+assert ell_fit.fun<round_fit.fun and abs(ell_fit.fun-optimize_ellipsoid(ellipsoid_energy(96)).fun)<1e-9
+# 4. Для каждой энергии сравниваем с точным решением в прямоугольной яме.
+error_phase=np.max(abs(np.sin(D-exact_phases(energies))))
+assert error_phase<2.e-6
+assert np.max(abs(np.sin(phases(energies_test,g=0.))))<1.e-7
+assert abs(smax-analytic_total(ep))/smax<1.e-6
+assert .66<ep<.68 and .97<fraction<.99 and abs(np.cos(d_phase(er)))<1e-8
+# 5. Сравнение интеграла по углам, суммы волн и оптической теоремы.
+nodes,weights=roots_legendre(64)
+for en in energies_test:
+    d=phases(en,L=8)[:,0]
+    integ=2*np.pi*np.dot(weights,abs(amplitude(en,nodes,d))**2)
+    optical=4*np.pi*amplitude(en,1.,d).imag/np.sqrt(en)
+    cross=cross_sections(en,d[:,None])[:,0].sum()
+    assert abs(cross/integ-1)<1.e-10 and abs(cross/optical-1)<1.e-10
+    assert abs(sigma(en)/cross-1)<1e-9
+print(f'Максимальная ошибка фазы по модулю π на всей сетке ≈ {error_phase:.2e}.')
+print('Все проверки пройдены.')
+```

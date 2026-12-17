@@ -1,0 +1,1785 @@
+---
+title: "Фурье-анализ и FFT — код к лекции 9"
+subtitle: "Численные методы для физиков"
+lang: ru
+jupyter: python3
+fig-dpi: 160
+format:
+  html:
+    page-layout: article
+    body-classes: notebook-page
+    toc: true
+    number-sections: true
+    include-in-header:
+      text: |
+        <style>
+        .notebook-page .cell-output-display img { max-width: 100%; height: auto; }
+        </style>
+  ipynb: default
+execute:
+  echo: true
+---
+
+У причала качается поплавок. Датчик измеряет высоту, а регистратор сохраняет показания через равные интервалы времени. По фарватеру проходит катер. Какое колебание усилилось после его прохода? Выведем способ найти одну волну, восстановим всю запись, соберём быстрое преобразование Фурье из коротких сумм и проверим, насколько точно по высоте можно определить скорость.
+
+[Скачать ноутбук Jupyter](09_fourier_and_fft.ipynb). Выполняйте ячейки сверху вниз. Нужны NumPy, Matplotlib и Jupyter. Данные для всех опытов вычисляются здесь.
+
+## Рабочая среда
+
+Все высоты и отклонения измеряем в сантиметрах, время в секундах, частоты в герцах. Чтобы сравнить два массива одинаковой формы, вычислим среднеквадратичную ошибку, передав их разность в `rms`.
+
+```{python}
+#| label: setup
+import numpy as np
+import matplotlib.pyplot as plt
+from matplotlib.patches import Circle, Polygon, Rectangle, FancyBboxPatch, Arc
+from matplotlib.ticker import FuncFormatter, FixedLocator
+from numpy.fft import rfft, irfft, rfftfreq
+from IPython.display import HTML, display
+from html import escape
+from timeit import repeat
+
+plt.rcParams.update({
+    'figure.figsize': (6.4, 3.9), 'figure.constrained_layout.use': True,
+    'font.family': 'DejaVu Sans', 'font.size': 12, 'legend.fontsize': 10,
+    'axes.spines.top': False, 'axes.spines.right': False, 'axes.titlesize': 13,
+    'lines.linewidth': 2, 'legend.frameon': False, 'figure.facecolor': 'white',
+    'axes.facecolor': 'white', 'text.usetex': False, 'axes.labelpad': 4,
+    'axes.spines.left': False, 'axes.edgecolor': '#a5b6be',
+    'xtick.color': '#425463', 'ytick.color': '#425463',
+    'text.color': '#252832', 'axes.labelcolor': '#252832',
+    'axes.titlelocation': 'left', 'axes.titlepad': 7,
+    'axes.axisbelow': True, 'axes.grid': True, 'grid.alpha': .19,
+    'grid.color': '#77909e', 'grid.linewidth': .8,
+})
+blue, red, green = '#2166ac', '#b64a19', '#167365'
+ink, gray = '#252832', '#91a4af'
+pale, sand = '#e6f0fa', '#fceee4'
+colors = [blue, green, red, '#8056a3', '#ae8121']
+
+def rms(values):
+    return np.sqrt(np.mean(np.abs(values)**2))
+
+def number(x, digits=3):
+    if abs(x) < .5 * 10**(-digits):
+        x = 0.0
+    return f'{x:.{digits}f}'.replace('.', ',').replace('-', '−')
+
+def show_table(headers, rows):
+    def row(values, tag='td'):
+        cells = ''.join(f'<{tag}>{escape(str(v))}</{tag}>' for v in values)
+        return '<tr>' + cells + '</tr>'
+    body = ''.join(row(values) for values in rows)
+    display(HTML('<table><thead>' + row(headers, 'th') +
+                 '</thead><tbody>' + body + '</tbody></table>'))
+
+def zero_line(ax, y=0):
+    ax.axhline(y, color=gray, lw=1.1, zorder=1)
+```
+
+Подготовим общие инструменты для графиков. Точки на спектрах указывают частоты, на которых мы действительно вычислили амплитуду. Высоты вертикальных отрезков отсчитываются от нуля.
+
+```{python}
+#| label: plot-tools
+def ticks(ax, axis='x', places=1):
+    def label(value, pos):
+        s = number(value, places)
+        return s.rstrip('0').rstrip(',') if places else s
+    obj = ax.xaxis if axis == 'x' else ax.yaxis
+    obj.set_major_formatter(FuncFormatter(label))
+
+def arrow(ax, start, end, color=ink, size=13, lw=2, style='-|>', **kw):
+    ax.annotate('', xy=end, xytext=start, zorder=5,
+                arrowprops=dict(arrowstyle=style, color=color, lw=lw,
+                                mutation_scale=size, shrinkA=0, shrinkB=0, **kw))
+
+def stems(ax, freq, values, color=blue, width=2.3, size=31, base=0):
+    ax.vlines(freq, base, values, color=color, lw=width, zorder=3)
+    ax.scatter(freq, values, s=size, color=color, zorder=4, edgecolors='white', lw=.6)
+
+def panels(size=(7.1, 4.3), share=True, heights=(1, 1)):
+    fig, axes = plt.subplots(2, 1, figsize=size, sharex=share,
+                             gridspec_kw={'height_ratios': heights})
+    return fig, axes
+
+def time_axis(ax, left, right, step, ylabel='x, см'):
+    ax.set(xlim=(left, right), ylabel=ylabel,
+           xticks=np.arange(left, right + .01 * step, step))
+    ticks(ax)
+
+def note(ax, x, y, text, color=ink, **kwargs):
+    ax.text(x, y, text, color=color, ha='center', va='center',
+            bbox=dict(boxstyle='round,pad=.18', fc='white', ec='none', alpha=.93),
+            zorder=8, **kwargs)
+```
+
+## Два участка записи
+
+### Что измеряет датчик
+
+Высота $h(t)$ меняется непрерывно. Положение поплавка отсчитываем по вертикальной рейке, закреплённой на причале. На схеме расстояние от нуля рейки до поверхности воды показывает, что именно попадёт в запись. Прилив медленно меняет местный уровень, а ветер и проходящие суда создают волны.
+
+```{python}
+#| label: fig-buoy
+#| fig-cap: 'Поплавок у причала.'
+#| fig-alt: 'Слева катер и набегающие волны, справа поплавок и неподвижная рейка. Стрелка показывает его высоту над нулём рейки.'
+fig, ax = plt.subplots(figsize=(7.3, 4.35))
+ax.set(xlim=(0, 12), ylim=(0, 7.1), aspect='equal')
+ax.axis('off')
+ax.add_patch(Rectangle((0, 0), 12, 7.1, fc='#f1f8fb'))
+s = np.linspace(0, 12, 1201)
+surface = 3.05 + .22*np.cos(2.45*(s-7.9)) + .07*np.sin(5.2*(s-7.9))
+for depth, shade, shift in [(0, '#9fd4e7', 0), (.6, '#73b8d5', 22), (1.3, '#4d98c0', 51)]:
+    ax.fill_between(s, 0, np.roll(surface, shift) - depth, color=shade)
+ax.plot(s, surface, color=blue, lw=1.7)
+# Катер и след за кормой
+ax.add_patch(Polygon([(1, 3.67), (3.85, 3.67), (3.13, 3.05), (1.44, 3.05)],
+                     facecolor='#274663', edgecolor=ink))
+ax.add_patch(Polygon([(1.6, 3.68), (1.6, 4.33), (2.55, 4.33), (3.2, 3.68)],
+                     facecolor='white', edgecolor=ink, lw=1.3))
+ax.add_patch(Polygon([(2.17, 3.82), (2.17, 4.21), (2.52, 4.21), (2.91, 3.82)],
+                     facecolor=blue))
+ax.plot([1.37, 2.67], [4.35]*2, color=red, lw=3)
+for j in range(3):
+    ax.plot([.12+j*.23, 1.75+j*.22], [2.78+j*.15, 2.89+j*.14], color='white', lw=1.6)
+ax.text(2.3, 5.12, 'Катер', ha='center', fontweight='bold')
+for j in range(2):
+    arrow(ax, (3.95+j*.36, 5.2-j*.38), (5.72+j*.36, 5.2-j*.38), blue, 12, 1.65)
+ax.text(5, 5.65, 'Ветер', color=blue, ha='center')
+arrow(ax, (3.7, 2.05), (6.7, 2.05), '#174664', 14)
+ax.text(5.2, 1.52, 'Волны к берегу', ha='center', color='#173854', fontsize=11)
+# Настил, сваи и рейка
+for post in (10.08, 11.46):
+    ax.add_patch(Rectangle((post, 0), .28, 4.55, fc='#806552'))
+ax.add_patch(Rectangle((9.48, 4.46), 2.52, .31, fc='#9c7353', ec='#634a36'))
+ax.text(10.8, 5.22, 'Причал', ha='center')
+ax.add_patch(Rectangle((9.3, .72), .5, 4.7, fc='white', ec=ink, lw=1.3))
+for j in range(22):
+    ax.plot([9.31, 9.66 if j % 5 == 0 else 9.5], [.92+.2*j]*2, color=ink, lw=1)
+ax.plot([7.9, 9.82], [.92]*2, color=ink, ls='--', lw=1.1)
+ax.plot([7.9, 9.31], [3.27]*2, color=ink, ls='--', lw=1.1)
+arrow(ax, (8.58, .92), (8.58, 3.27), ink, 12, 1.6, '<->')
+note(ax, 8.58, 2.08, '$h(t)$', fontsize=12)
+ax.text(9.56, .26, 'Ноль рейки', color='white', ha='center', fontsize=11, weight='bold')
+ax.add_patch(Circle((7.9, 3.27), .45, fc='#eb6827', ec='#923811', lw=1.3, zorder=6))
+ax.plot([7.5, 8.3], [3.27]*2, color='white', lw=3.1, zorder=7)
+ax.plot([7.9, 7.9], [3.68, 4.37], color=ink, lw=1.7)
+ax.add_patch(Polygon([(7.9, 4.37), (8.52, 4.18), (7.9, 4.02)], fc=red))
+ax.text(7.85, 4.93, 'Поплавок', color=red, ha='center', fontweight='bold')
+plt.show()
+```
+
+### Численный опыт с идеальным датчиком
+
+Зададим движение до и после прохода катера. Каждый участок длится $T=40$ с. Время на каждом участке отсчитывается от его начала. Датчик точно показывает высоту в момент измерения. Постоянную часть высоты примем равной 120 см.
+
+Сначала создадим контрольные данные. Модель нужна, чтобы позже сравнить найденные частоты, амплитуды и скорость с известным ответом. При поиске волн доступны только показания прибора и шаг записи.
+
+$$h(t)=120+\sum_{j}\big[a_j\cos(2\pi f_jt)+b_j\sin(2\pi f_jt)\big].$$
+
+Индекс `j` в программе начинается с нуля. На первом участке возьмём четыре слагаемых, на втором все пять. Частую сетку `fine_t` используем только для плавных линий на рисунках.
+
+```{python}
+#| label: sample
+dt = 1/8
+T = 40
+N = round(T/dt)
+t = np.arange(N)*dt
+level = 120
+f0 = .1
+freq_true = f0*np.arange(1, 6)
+a_true = np.array([12, 0, 3, -3, 0])
+b_true = np.array([0, 7, 4, 0, 2])
+amp_true = np.hypot(a_true, b_true)
+
+def model_waves(time):
+    angles = 2*np.pi*freq_true[:, None]*np.atleast_1d(time)
+    return (a_true[:, None]*np.cos(angles)
+            + b_true[:, None]*np.sin(angles))
+
+phase = 2*np.pi*freq_true[:, None]*t
+terms = model_waves(t)
+ideal_before = level + terms[[0, 1, 3, 4]].sum(axis=0)
+ideal_after = level + terms.sum(axis=0)
+h = ideal_after
+x = h-level
+fine_t = np.linspace(0, T, 3201)
+fine_waves = model_waves(fine_t)
+fine_x = fine_waves.sum(axis=0)
+assert len(t) == 320 and t[-1] == 39.875
+np.testing.assert_allclose([ideal_before.mean(), h.mean()], level)
+```
+
+```{python}
+#| label: fig-records
+#| fig-cap: 'Высота поплавка по одной и той же рейке.'
+#| fig-alt: 'Две записи по 40 секунд. Крупные гребни идут через 10 секунд, но впадины выглядят по-разному.'
+fig, axes = panels()
+for ax, data, title in zip(axes, [fine_x-fine_waves[2], fine_x],
+                           ['До прохода катера', 'После прохода катера']):
+    ax.set(title=title, ylim=(94, 148), yticks=[100, 120, 140])
+    time_axis(ax, 0, 40, 5, 'h, см')
+    ax.axhline(level, color=blue, lw=1.2, ls='--')
+    ax.plot(fine_t, level+data, color=ink, lw=1.9)
+axes[1].set_xlabel('Время, с')
+plt.show()
+```
+
+### Высота по рейке и отклонение от уровня
+
+Оставим одну волну. Вычитание постоянной высоты $120$ см переносит ноль шкалы к уровню воды. Величина $x(t)=h(t)-120$ см на гребне равна $+12$ см, во впадине $-12$ см. При переносе рейки обе отметки изменятся на одну величину, а их разность сохранится.
+
+```{python}
+#| label: fig-level
+#| fig-cap: 'Один и тот же подъём относительно двух начал отсчёта.'
+#| fig-alt: 'Высота меняется от 108 до 132 см, отклонение от минус 12 до плюс 12 см.'
+fig, axes = panels()
+for ax, offset, title, var in zip(axes, [level, 0],
+        ['Высота по рейке', 'Отклонение от уровня воды'], ['h', 'x']):
+    time_axis(ax, 0, 20, 5, var+', см')
+    ax.set(title=title, ylim=(offset-15.5, offset+17),
+           yticks=offset+np.array([-12, 0, 12]))
+    ax.axhline(offset, color=gray, ls='--', lw=1.35)
+    ax.plot(fine_t, offset+fine_waves[0], color=blue)
+    arrow(ax, (10, offset), (10, offset+12), red, 11, 1.6, '<->')
+    note(ax, 11.65, offset+6, '12 см', red, fontsize=11)
+axes[1].set_xlabel('Время, с')
+plt.show()
+```
+
+### Период и амплитуда
+
+Косинус возвращается к тому же значению и направлению движения, когда его аргумент увеличивается на $2\pi$. Поэтому волна $x_1(t)=12\cos(2\pi\cdot 0{,}1\,t)$ повторяется через $P=10$ с. Частота $f=1/P$ равна $0{,}1$ Гц.
+
+```{python}
+#| label: fig-wave
+#| fig-cap: 'Как прочитать период и амплитуду одной волны.'
+#| fig-alt: 'Между гребнями 10 секунд, от среднего уровня до гребня 12 сантиметров.'
+fig, ax = plt.subplots(figsize=(7, 3.9))
+time_axis(ax, 0, 20, 2.5)
+ax.set(xlabel='Время, с', ylim=(-16, 20), yticks=[-12, -6, 0, 6, 12])
+ax.plot(fine_t, fine_waves[0], color=blue, lw=2.7)
+zero_line(ax)
+ax.vlines([0, 10], 12, 17.5, color=gray, lw=1, ls='--')
+arrow(ax, (.06, 16.4), (10, 16.4), green, 14, 1.8, '<->')
+note(ax, 5, 16.4, 'Период 10 с', green, weight='bold')
+arrow(ax, (10, 0), (10, 12), red, 14, 1.8, '<->')
+ax.hlines(12, 10, 16, ls='--', color=gray, lw=1)
+note(ax, 14.7, 7.5, 'Амплитуда 12 см', red, weight='bold')
+ax.scatter([0, 10, 20], [12]*3, color=blue, s=35, zorder=8, clip_on=False)
+plt.show()
+```
+
+### Складываем две волны
+
+Вторая волна $x_2(t)=7\sin(2\pi\cdot0{,}2\,t)$ через 1,25 с впервые достигает гребня. На следующем её гребне первая волна уже опустилась ниже нуля. Сравните отметки на рисунке. Зная обе волны, мы просто складываем их отклонения. Как по сумме измерить вклад каждой?
+
+```{python}
+#| label: fig-add
+#| fig-cap: 'Сумма двух гармонических волн.'
+#| fig-alt: 'На первом отмеченном гребне вторая волна усиливает подъём первой, на следующем почти компенсирует её отклонение.'
+fig, (top, bottom) = panels()
+instants = np.array([1.25, 6.25])
+heights = model_waves(instants)[:2]
+for ax in [top, bottom]:
+    time_axis(ax, 0, 15, 2.5)
+    ax.set(ylim=(-20, 20), yticks=[-15, 0, 15])
+    zero_line(ax)
+    ax.vlines(instants, -20, 20, colors=gray, ls='--', lw=1.3)
+for j, label in enumerate(['Период 10 с', 'Период 5 с']):
+    top.plot(fine_t, fine_waves[j], color=colors[j], label=label)
+    top.scatter(instants, heights[j], color=colors[j], s=34, zorder=4)
+top.legend(loc='lower left', ncol=2, bbox_to_anchor=(0, 1), borderaxespad=0)
+bottom.plot(fine_t, fine_waves[:2].sum(axis=0), color=ink)
+bottom.scatter(instants, heights.sum(axis=0), color=red, s=42, zorder=4)
+bottom.set(xlabel='Время, с', title='Поплавок на двух волнах')
+plt.show()
+```
+
+## Как измерить одну гармонику
+
+### Умножение и усреднение
+
+Умножим сумму двух волн на косинус с периодом 10 с. Обозначим его аргумент через $\theta=2\pi\cdot0{,}1\,t$. По формулам произведения
+
+$$
+\begin{aligned}
+12\cos^2\theta &=6+6\cos(2\theta),\\
+7\sin(2\theta)\cos\theta &=\frac72[\sin(3\theta)+\sin\theta].
+\end{aligned}
+$$
+
+За 10 с каждый синус и косинус справа проходит целое число периодов. Положительные и отрицательные площади равны, остаётся только постоянное слагаемое 6 см. Удвоив среднее произведения, вернём амплитуду 12 см.
+
+```{python}
+#| label: products
+two = terms[0]+terms[1]
+test = np.cos(phase[0])
+np.testing.assert_allclose((terms[:2]*test).mean(axis=1), [6, 0], atol=1e-13)
+assert np.isclose(2*np.mean(two*test), 12)
+
+def products_plot(samples, names, size=(7.1, 4.0)):
+    fig, axes = panels(size)
+    for ax, values, title in zip(axes, samples, names):
+        data = np.r_[values[:80], values[0]]
+        u = np.arange(81)*dt
+        avg = values.mean()
+        time_axis(ax, 0, 10, 2, 'Вклад, см')
+        ax.set(title=title, ylim=(min(-1, data.min()-1), data.max()+1.7))
+        ax.fill_between(u, data, 0, where=data>=0, interpolate=True, fc=blue, alpha=.26)
+        ax.fill_between(u, data, 0, where=data<0, interpolate=True, fc=red, alpha=.32)
+        ax.plot(u, data, color=ink, lw=1.5)
+        ax.axhline(avg, ls='--', color=green, lw=1.4)
+        label = 'Среднее ' + number(avg, 1).replace(',0', '') + ' см'
+        ax.text(1, 1.07, label, ha='right', transform=ax.transAxes,
+                color=green, fontsize=11, weight='bold')
+    axes[1].set_xlabel('Время, с')
+    plt.show()
+```
+
+```{python}
+#| label: fig-products
+#| fig-cap: 'Произведения при проверке частоты 0,1 Гц.'
+#| fig-alt: 'Среднее вклада первой волны равно 6 см, положительная и отрицательная площади для второй равны по модулю.'
+products_plot(terms[:2]*test, [r'Первая волна $\times\,\cos\theta$',
+                             r'Вторая волна $\times\,\cos\theta$'])
+```
+
+### Если волна начинается с нуля
+
+Для второй волны пробный косинус с правильной частотой даёт ноль. Синус попадает в фазу. Чтобы не потерять волну с неизвестным началом, проверим оба направления. У гармоники $A\cos(\theta-\varphi)$ косинусный и синусный коэффициенты равны $a=A\cos\varphi$ и $b=A\sin\varphi$. Поэтому $A=\sqrt{a^2+b^2}$ и $\varphi=\operatorname{atan2}(b,a)$ при $A>0$.
+
+```{python}
+#| label: fig-phase
+#| fig-cap: 'Одна частота 0,2 Гц, две проверки.'
+#| fig-alt: 'Среднее произведение с косинусом равно нулю, с синусом равно 3,5 см.'
+second_tests = terms[1]*np.array([np.cos(phase[1]), np.sin(phase[1])])
+np.testing.assert_allclose(second_tests.mean(axis=1), [0, 3.5], atol=1e-13)
+products_plot(second_tests, ['Умножаем на косинус', 'Умножаем на синус'])
+```
+
+### От движения к отсчётам
+
+Между двумя соседними записями проходит $\Delta t=0{,}125$ с. Время $t_n=n\Delta t$ отсчитываем от начала участка. Регистратор сохраняет показания датчика. Вычитая из каждого показания 120 см, получаем массив отклонений `two`.
+
+Момент $t=1$ с открывает вторую секунду. Поэтому на первую секунду приходится ровно восемь отсчётов. Для всего участка последний момент измерения равен $T-\Delta t$.
+
+```{python}
+#| label: fig-sampling
+#| fig-cap: 'Первая секунда движения на двух волнах.'
+#| fig-alt: 'Непрерывная линия и восемь записанных значений. Третий отсчёт при 0,25 с даёт 14 см.'
+fig, (ax, strip) = panels((7.6, 4.35), share=False, heights=(3.25, 1.15))
+ax.plot(fine_t, fine_waves[:2].sum(axis=0), color=ink, lw=2.1,
+        label='Движение поплавка')
+ax.scatter(t[:8], two[:8], color=blue, edgecolor='white', s=58,
+           zorder=4, label='Отсчёты')
+ax.scatter(t[2], two[2], color=red, edgecolor='white', s=89, zorder=5)
+ax.vlines(t[2], 11.5, two[2], color=red, ls='--', lw=1.35)
+ax.set(xlim=(-.13, 1.015), ylim=(11.5, 17.4), ylabel='x, см',
+       xticks=np.arange(5)*.25, xlabel='Время, с')
+ticks(ax, places=2)
+ax.legend(loc='upper left', ncol=2)
+note(ax, .39, 13.25, '14,0 см', red, weight='bold')
+strip.axis('off')
+strip.set(xlim=(-.13, 1.015), ylim=(-.1, 2))
+strip.add_patch(Rectangle((-.13, .92), 1.145, .96, fc=pale))
+strip.add_patch(Rectangle((.1875, 0), .125, 1.88, fc=sand))
+for row, label in [(1.4, '$t_n$, с'), (.45, '$x_n$, см')]:
+    strip.text(-.072, row, label, ha='center', va='center', fontsize=11)
+for n in range(8):
+    for row, value in [(1.4, number(t[n]).rstrip('0').rstrip(',')),
+                       (.45, number(two[n], 1))]:
+        strip.text(t[n], row, value, ha='center', va='center',
+                   fontsize=10.4, color=red if n == 2 else blue, weight='bold')
+plt.show()
+```
+
+### На каких частотах считать
+
+Подберём пробные косинусы так, чтобы на отрезке $T$ они укладывались целое число раз. Их частоты $f_k=k/T$ различаются на $\Delta f=1/T=0{,}025$ Гц. У гармоники с периодом 10 с за это время четыре полных цикла.
+
+```{python}
+#| label: fig-grid
+#| fig-cap: 'Три соседних узла частотной сетки для записи длиной 40 с.'
+#| fig-alt: 'Косинусы совершают три, четыре и пять колебаний.'
+fig, axes = plt.subplots(3, 1, sharex=True, figsize=(7.3, 5))
+for ax, k in zip(axes, [3, 4, 5]):
+    ax.plot(t, np.cos(2*np.pi*k*t/T), color=blue if k == 4 else gray)
+    time_axis(ax, 0, T, 5, f'k = {k}')
+    ax.set(title=number(k/T)+' Гц', ylim=(-1.2, 1.2))
+    zero_line(ax)
+axes[-1].set_xlabel('Время, с')
+plt.show()
+```
+
+Вычислим два средних по отсчётам. Для частот сетки строго между нулём и $1/(2\Delta t)$ удвоение восстанавливает коэффициенты. Особые случаи на границах разберём при вычислении всего спектра.
+
+```{python}
+#| label: probe
+def probe(x, t, f):
+    angle = 2*np.pi*f*t
+    a = 2*np.mean(x*np.cos(angle))
+    b = 2*np.mean(x*np.sin(angle))
+    return a, b, np.hypot(a, b)
+
+a1, b1, A1 = probe(two, t, 0.1)
+```
+
+```{python}
+#| label: probe-values
+ks = [3, 4, 5, 8]
+values = np.array([probe(two, t, k/T) for k in ks])
+np.testing.assert_allclose(values, [[0, 0, 0], [12, 0, 12], [0, 0, 0], [0, 7, 7]],
+                           atol=1e-12)
+show_table(['k', 'f, Гц', 'a, см', 'b, см', 'A, см'],
+           [[k, number(k/T), *(number(v, 0) for v in row)]
+            for k, row in zip(ks, values)])
+```
+
+## Две проверки на одном рисунке
+
+Представим каждое слагаемое в виде вектора с координатами $(x_n\cos\theta_n,-x_n\sin\theta_n)$, где $\theta_n=2\pi ft_n$. Запись комплексным числом короче
+
+$$z_n=x_ne^{-2\pi ift_n},\qquad \frac1N\sum_n z_n=\frac{a-ib}{2}.$$
+
+Синяя точка на окружности задаёт направление поворота. Длину и знак вносит положение поплавка. Когда он ниже среднего уровня, вектор разворачивается на пол-оборота.
+
+```{python}
+#| label: fig-turn
+#| fig-cap: 'Три положения вектора за половину периода.'
+#| fig-alt: 'Через 5 секунд и направление, и знак отклонения изменились. Результат снова направлен вправо.'
+def plane(ax, radius=12, bound=1.25):
+    limit = radius*bound
+    ax.set(xlim=(-limit, limit), ylim=(-limit, limit), aspect='equal')
+    ax.axis('off')
+    ax.add_patch(Circle((0, 0), radius, ec='#b0c1cb', fill=False, lw=1.3))
+    for end in [(radius*1.14, 0), (0, radius*1.14)]:
+        ax.plot([-end[0], end[0]], [-end[1], end[1]], color='#c8d3db', lw=1)
+
+def xy(z):
+    return z.real, z.imag
+
+def centered(ax, where, label, color=ink, **kwargs):
+    ax.text(.5, where, label, transform=ax.transAxes, ha='center', va='center',
+            color=color, **kwargs)
+
+fig, axes = plt.subplots(1, 3, figsize=(7.6, 3.5))
+for ax, moment in zip(axes, [0, 1.25, 5]):
+    plane(ax)
+    z = np.exp(-2j*np.pi*f0*moment)
+    displacement = 12*z.real
+    result = displacement*z
+    ax.plot([0, 12*z.real], [0, 12*z.imag], color=blue, ls=':', lw=2.4)
+    ax.scatter(*xy(12*z), color=blue, s=87, zorder=4)
+    arrow(ax, (0, 0), xy(result), red, 16, 2.8)
+    ax.scatter(0, 0, color=ink, s=19, zorder=7)
+    centered(ax, 1.08, 't = '+number(moment, 2).rstrip('0').rstrip(',')+' с',
+             weight='bold')
+    centered(ax, -.077, 'x = '+number(displacement, 1).replace(',0', '')+' см', red)
+plt.show()
+```
+
+### Как меняется среднее
+
+Для первой волны проверим три соседних номера. При совпадении частот одна часть произведения остановится, другая продолжит вращение с удвоенной частотой. Рыжая точка на каждом графике показывает среднее по 320 моментам времени.
+
+```{python}
+#| label: fig-wind
+#| fig-cap: 'Частота вращения и средняя точка.'
+#| fig-alt: 'За три и пять оборотов среднее равно нулю. Через четыре оборота оно равно 6 см по действительной оси.'
+fig, axes = plt.subplots(1, 3, figsize=(7.5, 3.6))
+for ax, k in zip(axes, [3, 4, 5]):
+    plane(ax, bound=1.16)
+    z = terms[0]*np.exp(-2j*np.pi*k*t/T)
+    mean = z.mean()
+    path = np.r_[z, z[0]]
+    ax.plot(path.real, path.imag, color=blue, lw=1.5)
+    ax.scatter(z.real, z.imag, color=blue, s=4, alpha=.42)
+    ax.scatter(*xy(mean), color=red, s=84, edgecolor='white', zorder=8)
+    centered(ax, 1.09, f'{k} '+('оборота' if k<5 else 'оборотов'), weight='bold')
+    centered(ax, -.10, 'Среднее '+number(mean.real, 0)+' см', red, fontsize=11)
+    assert np.isclose(mean, 6 if k == 4 else 0)
+plt.show()
+```
+
+### Ортогональность
+
+Пусть в записи есть комплексная гармоника с номером $l$. При проверке номера $k$ остаются степени числа $q=e^{2\pi i(l-k)/N}$. Если $l=k$, все степени равны единице. Иначе при $0\leq l,k<N$ имеем $q\ne1$, но $q^N=1$. Формула суммы геометрической прогрессии даёт
+
+$$\frac{1}{N}\sum_{n=0}^{N-1}q^n=\frac{1-q^N}{N(1-q)}=0.$$
+
+Для ясности возьмём восемь векторов. Справа они попарно компенсируются. Формула справедлива и при нечётной длине, когда противоположных пар может не быть.
+
+```{python}
+#| label: fig-orthogonal
+#| fig-cap: 'Восемь слагаемых в сумме по частотам.'
+#| fig-alt: 'При совпадении частот все векторы направлены вправо, при разности номеров один они равномерно распределены по кругу.'
+fig, axes = plt.subplots(1, 2, figsize=(6.8, 3.95))
+for ax, delta in zip(axes, [0, 1]):
+    plane(ax, radius=1)
+    roots = np.exp(2j*np.pi*delta*np.arange(8)/8)
+    for z in roots[:8 if delta else 1]:
+        arrow(ax, (0, 0), xy(z), blue, 14, 2.3)
+    if not delta:
+        ax.text(.45, .16, '× 8', color=blue, fontsize=13)
+    ax.scatter(*xy(roots.mean()), color=red, s=75, zorder=7, edgecolor='white')
+    centered(ax, 1.035, r'$l=k$' if not delta else r'$l=k+1$', fontsize=15)
+    centered(ax, -.025, f'Среднее {1-delta}', red, weight='bold')
+    assert np.isclose(roots.mean(), 1-delta)
+plt.show()
+```
+
+## Восстанавливаем движение поплавка
+
+### Пять пиков
+
+Вернёмся ко второму участку. Уберём постоянную часть и проверим все положительные частоты до половины частоты дискретизации. В этом опыте нет компоненты на самой границе. Порог $10^{-10}$ см отделяет нулевые коэффициенты с погрешностью округления. Проверим результат по исходным параметрам модели.
+
+```{python}
+#| label: find-waves
+bins = np.arange(1, (N+1)//2)
+est = np.array([probe(x, t, k/T) for k in bins])
+present = est[:, 2] > 1e-10
+indices = bins[present]
+a, b, amp = est[present].T
+freq = indices/T
+np.testing.assert_array_equal(indices, [4, 8, 12, 16, 20])
+np.testing.assert_allclose([a, b, amp], [a_true, b_true, amp_true], atol=1e-12)
+np.testing.assert_allclose(freq, freq_true)
+print('Номера частот', indices)
+```
+
+```{python}
+#| label: fig-spectrum
+#| fig-cap: 'Одно движение и его амплитудный спектр.'
+#| fig-alt: 'Частоты от 0,1 до 0,5 Гц имеют амплитуды 12, 7, 5, 3 и 2 см.'
+fig, (top, bottom) = panels((7.2, 4.4), share=False)
+time_axis(top, 0, 20, 5)
+top.plot(fine_t, fine_x, color=ink)
+zero_line(top)
+top.set(xlabel='Время, с', ylim=(-23, 24), yticks=[-20, 0, 20])
+bottom.set(xlim=(0, .6), ylim=(0, 15), xlabel='Частота, Гц', ylabel='A, см',
+           xticks=np.arange(7)/10, yticks=[0, 5, 10])
+ticks(bottom)
+for fj, Aj, c in zip(freq, amp, colors):
+    stems(bottom, fj, Aj, c, width=3, size=48)
+    bottom.text(fj, Aj+1, number(Aj, 0), color=c, weight='bold', ha='center')
+plt.show()
+```
+
+### Что меняется с каждой добавленной волной
+
+Вернём найденным коэффициентам их косинусы и синусы. Сложим первые $M$ волн и сравним результат со вторым участком записи. Остаток в конкретный момент и ошибка на всём участке отвечают на разные вопросы
+
+$$
+r_M(t_n)=x_n-S_M(t_n),\qquad
+\varepsilon_M=\sqrt{\frac{1}{N}\sum_{n=0}^{N-1}r_M(t_n)^2}.
+$$
+
+По горизонтали на всех пяти рисунках отложены первые 20 с. Ошибку считаем по всем 320 значениям. Выделим один момент $t=5$ с. Здесь высота по рейке составляет 102 см, отклонение от уровня воды равно $-18$ см.
+
+```{python}
+#| label: reconstruction
+angles = 2*np.pi*freq[:, None]*t
+waves = a[:, None]*np.cos(angles)+b[:, None]*np.sin(angles)
+sums = np.cumsum(waves, axis=0)
+residual = x-sums
+errors = np.array([rms(r) for r in residual])
+theory = np.array([np.linalg.norm(amp[m:])/np.sqrt(2) for m in range(1, 6)])
+at5 = round(5/dt)
+assert t[at5] == 5 and np.isclose(h[at5], 102)
+np.testing.assert_allclose(residual[:, at5], [-6, -6, -3, 0, 0], atol=1e-12)
+assert np.all(np.diff(errors)<0) and errors[-1] < 1e-12
+
+def plot_sum(m):
+    j = m-1
+    fig, (top, bottom) = panels((7.35, 4.3), heights=(1.22, 1))
+    for ax in (top, bottom):
+        time_axis(ax, 0, 20, 2.5)
+        zero_line(ax)
+        ax.axvline(5, color=gray, ls=':', lw=1.4)
+    name = ['1 гармоника', '2 гармоники', '3 гармоники',
+            '4 гармоники', '5 гармоник'][j]
+    top.plot(fine_t, fine_x, color=ink, lw=2.35, label='Поплавок после прохода катера')
+    top.plot(t, sums[j], ls='--', color=blue, lw=2.1, label=name)
+    top.scatter(5, x[at5], s=57, color=ink, zorder=6)
+    top.scatter(5, sums[j, at5], s=34, color=blue, zorder=7, edgecolor='white')
+    top.legend(ncol=2, loc='lower left', bbox_to_anchor=(0, 1), borderaxespad=0)
+    top.set(ylim=(-24, 26), yticks=[-20, 0, 20])
+    bottom.fill_between(t, residual[j], color=red, alpha=.13)
+    bottom.plot(t, residual[j], color=red, lw=1.85)
+    bottom.scatter(5, residual[j, at5], color=red, s=48, zorder=5, edgecolor='white')
+    bottom.set(ylabel='Остаток, см', xlabel='Время, с', ylim=(-14, 14),
+               yticks=[-10, 0, 10])
+    if m <= 3:
+        note(bottom, 5, -11, number(residual[j, at5], 0)+' см', red, fontsize=11)
+    if m == 4:
+        bottom.hlines([-2, 2], 0, 20, ls=':', color=red, lw=1)
+    label = number(errors[j], 2)+' см' if m < 5 else r'$<10^{-12}$ см'
+    bottom.set_title('Среднеквадратичная ошибка  ' + label, fontsize=11.5, color=red)
+    plt.show()
+```
+
+#### Сначала одна гармоника
+
+Самый высокий пик соответствует $12\cos(2\pi\cdot0{,}1\,t)$. Через 5 с первая волна даёт только $-12$ см. Остальные волны вместе опускают поплавок ещё на 6 см.
+
+```{python}
+#| label: fig-sum-one
+#| fig-cap: 'Одна гармоника воспроизводит крупные гребни.'
+#| fig-alt: 'На пятой секунде остаток равен минус 6 см, среднеквадратичная ошибка 6,60 см.'
+plot_sum(1)
+```
+
+#### Вторая гармоника
+
+Слагаемое $7\sin(2\pi\cdot0{,}2\,t)$ сдвигает гребни. В момент $t=5$ с это слагаемое равно нулю, но ошибка по всей записи уменьшается.
+
+```{python}
+#| label: fig-sum-two
+#| fig-cap: 'Сумма двух волн.'
+#| fig-alt: 'Гребни сдвинулись, в момент 5 с разность сохранилась. Ошибка за 40 с уменьшилась до 4,36 см.'
+plot_sum(2)
+```
+
+#### Третья гармоника
+
+На частоте 0,3 Гц оба коэффициента отличны от нуля. Амплитуда равна $\sqrt{3^2+4^2}=5$ см. Через 5 с косинус даёт $-3$ см, синус обращается в ноль.
+
+```{python}
+#| label: fig-sum-three
+#| fig-cap: 'Три волны передают форму впадины.'
+#| fig-alt: 'В момент 5 с сумма равна минус 15 см при отклонении минус 18 см. Ошибка за 40 с равна 2,55 см.'
+plot_sum(3)
+```
+
+#### Четвёртая гармоника
+
+Отрицательный коэффициент косинуса означает, что при $t=0$ эта волна начинается во впадине. После её добавления при $t=5$ с всё совпало. Остаток на других участках ещё заметен.
+
+```{python}
+#| label: fig-sum-four
+#| fig-cap: 'В остатке осталась одна синусоида.'
+#| fig-alt: 'Через каждые две секунды остаток повторяется. Его амплитуда равна 2 см, среднеквадратичное значение 1,41 см.'
+plot_sum(4)
+```
+
+#### Пятая гармоника
+
+Добавим последнее слагаемое с периодом 2 с. Теперь сумма воспроизводит всё движение поплавка с точностью до округления.
+
+```{python}
+#| label: fig-sum-five
+#| fig-cap: 'Все пять слагаемых восстановили движение.'
+#| fig-alt: 'Линии совпадают во всех отсчётах, абсолютная среднеквадратичная ошибка меньше 10 в степени минус 12 см.'
+plot_sum(5)
+```
+
+### Проверка сходимости
+
+При вычислении среднего квадрата остатка произведения разных гармоник исчезают по ортогональности. Среднее квадрата каждой оставшейся волны равно $A_j^2/2$. Получаем равенство Парсеваля для этой модели
+
+$$\varepsilon_M^2=\frac12\sum_{j=M+1}^{5} A_j^2.$$
+
+При добавлении одной волны средний квадрат ошибки уменьшается на половину квадрата её амплитуды. Для любого другого набора коэффициентов на тех же частотах сумма $R$ даст
+$\langle(x-R)^2\rangle=\varepsilon_M^2+\langle(S_M-R)^2\rangle$.
+Угловые скобки обозначают среднее по отсчётам. Отсюда следует оптимальность полученных коэффициентов по среднеквадратичной ошибке.
+
+```{python}
+#| label: rms-check
+np.testing.assert_allclose(errors, theory, atol=1e-12)
+np.testing.assert_allclose(-np.diff(errors**2), amp[1:]**2/2, atol=1e-12)
+show_table(['Волн', 'По остатку, см', 'По спектру, см'],
+           [[m, number(e, 2) if m<5 else '< 10⁻¹²', number(ref, 2)]
+            for m, (e, ref) in enumerate(zip(errors, theory), 1)])
+```
+
+## Какая волна добавилась
+
+Вычтем среднюю высоту на каждом участке отдельно. Применим одни и те же пробные частоты к обоим массивам. Найдём частоту, на которой амплитуда выросла больше всего.
+
+```{python}
+#| label: compare-clean
+def scanned(data):
+    centered_data = data-data.mean()
+    return np.array([probe(centered_data, t, k/T)[2] for k in bins])
+
+clean_before = scanned(ideal_before)
+clean_after = scanned(ideal_after)
+clean_index = np.argmax(clean_after-clean_before)
+assert bins[clean_index] == 12
+np.testing.assert_allclose([clean_before[clean_index], clean_after[clean_index]],
+                           [0, 5], atol=1e-12)
+
+def compare_plot(first, second, digits, index):
+    fig, axes = panels((7.05, 4.35))
+    ftest = bins/T
+    visible = ftest <= .6
+    fj = ftest[index]
+    for ax, data, title in zip(axes, [first, second],
+                               ['До прохода катера', 'После прохода катера']):
+        ax.set(title=title, xlim=(0, .6), ylim=(-.55, 13.5),
+               xticks=np.arange(7)/10, yticks=[0, 5, 10], ylabel='A, см')
+        ax.axvspan(fj-.017, fj+.017, color=sand)
+        ticks(ax)
+        zero_line(ax)
+        stems(ax, ftest[visible], data[visible], blue, 2.3, 24)
+        stems(ax, fj, data[index], red, 3.2, 58)
+        note(ax, fj, data[index]+2.4, number(data[index], digits)+' см', red,
+             weight='bold')
+    axes[1].set_xlabel('Частота, Гц')
+    plt.show()
+```
+
+```{python}
+#| label: fig-change-clean
+#| fig-cap: 'Сравнение двух участков для идеального датчика.'
+#| fig-alt: 'Появился один новый пик на частоте 0,3 Гц. Его амплитуда равна 5 см.'
+compare_plot(clean_before, clean_after, 0, clean_index)
+```
+
+До прохода катера колебания с периодом примерно $3{,}33$ с не было. После прохода оно появилось. Это именно та волна, которую мы добавили в модель. Теперь проверим, сохранится ли результат для реального прибора.
+
+## Когда датчик измеряет с шумом
+
+### Ошибка одного показания
+
+Движение поплавка оставим прежним. К каждому из 320 показаний на обоих участках прибавим независимую случайную ошибку $\eta_n$ из нормального распределения со средним 0 и стандартным отклонением $\sigma=2$ см. Показание станет равным $h(t_n)+\eta_n$. Зафиксируем начальное состояние, чтобы числа в опыте воспроизводились.
+
+```{python}
+#| label: add-noise
+sigma = 2
+rng = np.random.default_rng(9)
+noise_before = rng.normal(0, sigma, N)
+noise_after = rng.normal(0, sigma, N)
+before = ideal_before+noise_before
+after = ideal_after+noise_after
+assert number(after[at5], 1) == '104,7'
+assert number(noise_after[at5], 1) == '2,7'
+
+def sensor_plot(estimate=None):
+    fig, (top, bottom) = panels((7.25, 4.4), heights=(1.2, 1))
+    time_axis(top, 3, 7, .5, 'h, см')
+    time_axis(bottom, 3, 7, .5, 'Ошибка, см')
+    use = (t>=3) & (t<=7)
+    for ax in (top, bottom):
+        ax.axvline(5, ls=':', color=gray, lw=1.2)
+    top.plot(fine_t, level+fine_x, color=ink, lw=2, label='Поплавок')
+    top.scatter(t[use], after[use], s=21, color=red, label='Датчик', zorder=3)
+    top.scatter(5, after[at5], s=62, color=red, edgecolor='white', zorder=5)
+    top.scatter(5, h[at5], s=39, color=ink, edgecolor='white', zorder=5)
+    top.set(ylim=(96, 129), yticks=[100, 110, 120])
+    zero_line(bottom)
+    stems(bottom, t[use], noise_after[use], red, 1.4, 17)
+    bottom.set(ylim=(-6, 6), xlabel='Время, с', yticks=[-4, 0, 4])
+    if estimate is None:
+        top.annotate('104,7 см', (5, after[at5]), (4.72, 119), color=red,
+                     arrowprops=dict(arrowstyle='->', color=red), ha='center')
+        note(top, 5, 98.6, '102 см', ink, fontsize=10)
+        note(bottom, 5, 4.8, '+2,7 см', red, weight='bold', fontsize=11)
+    else:
+        top.plot(t, estimate, color=blue, ls='--', lw=2.1, label='Пять волн')
+        bottom.plot(t, estimate-h, color=blue, lw=2.3)
+    top.legend(loc='lower left', bbox_to_anchor=(0, 1), borderaxespad=0, ncol=3)
+    plt.show()
+```
+
+```{python}
+#| label: fig-sensor-noise
+#| fig-cap: 'К прежнему движению добавилась ошибка измерения.'
+#| fig-alt: 'Через 5 с поплавок на высоте 102 см, датчик показал 104,7 см. Снизу показаны ошибки отдельных отсчётов.'
+sensor_plot()
+```
+
+### Ошибка амплитуды
+
+Повторим сравнение без каких-либо изменений алгоритма. Сохранилась ли частота наибольшего роста? Насколько изменилась амплитуда на втором участке?
+
+```{python}
+#| label: compare
+amp_before = scanned(before)
+amp_after = scanned(after)
+imax = np.argmax(amp_after-amp_before)
+peak = bins[imax]/T
+assert np.isclose(peak, .3)
+assert number(amp_before[imax], 2) == '0,26'
+assert number(amp_after[imax], 2) == '5,13'
+print('Период добавленной волны', number(1/peak, 2), 'с')
+```
+
+```{python}
+#| label: fig-change
+#| fig-cap: 'Те же спектры при ошибках измерения.'
+#| fig-alt: 'На частоте 0,3 Гц амплитуды изменились до 0,26 и 5,13 см, вдали от основных частот появились мелкие пики.'
+compare_plot(amp_before, amp_after, 2, imax)
+```
+
+На втором участке оценка амплитуды увеличилась на 0,13 см по сравнению с моделью. Разность двух измеренных амплитуд равна 4,87 см. Это отдельная величина, которая зависит ещё и от шума в первой записи.
+
+### Высота по пяти самым заметным пикам
+
+Найдём пять наибольших амплитуд на втором участке, определим обе проекции и сложим полученные волны. Вернём среднюю высоту по рейке. Число волн известно из постановки опыта. Их частоты и коэффициенты выбираем только по показаниям прибора. Чистую запись используем при проверке.
+
+```{python}
+#| label: noisy-rebuild
+strong = np.sort(bins[np.argsort(amp_after)[-5:]])
+observed = after-after.mean()
+fit_x = np.zeros_like(observed)
+for k in strong:
+    ak, bk, _ = probe(observed, t, k/T)
+    angle = 2*np.pi*k*t/T
+    fit_x += ak*np.cos(angle)+bk*np.sin(angle)
+fit_height = after.mean()+fit_x
+raw_error = after-ideal_after
+fit_error = fit_height-ideal_after
+np.testing.assert_array_equal(strong, indices)
+assert number(fit_height[at5], 1) == '101,4'
+assert [number(rms(e), 2) for e in [raw_error, fit_error]] == ['2,06', '0,33']
+print('Ошибка показаний', number(rms(raw_error), 2), 'см')
+print('Ошибка по пяти волнам', number(rms(fit_error), 2), 'см')
+```
+
+```{python}
+#| label: fig-noisy-rebuild
+#| fig-cap: 'Как меняется ошибка высоты после отбора пяти волн.'
+#| fig-alt: 'Оранжевые ошибки прибора достигают нескольких сантиметров. Синяя линия ошибки восстановления остаётся близко к нулю.'
+sensor_plot(fit_height)
+```
+
+### Зависимость от времени наблюдения
+
+Косинусная проверка линейна по показаниям. Чтобы измерить разброс её результата, достаточно подставить одни ошибки $\eta_n$. Независимость даёт
+$$
+\operatorname{Var}(a)=\frac{4\sigma^2}{N^2}\sum_{n=0}^{N-1}\cos^2(2\pi f t_n)
+=\frac{2\sigma^2}{N}.
+$$
+Последний переход требует целого числа периодов и внутренней частоты сетки. Проведём по 600 опытов при каждой длительности. Теория предсказывает уменьшение среднеквадратичной ошибки как $1/\sqrt{T}$ при фиксированном шаге записи.
+
+```{python}
+#| label: noise-scaling
+lengths = np.array([10, 20, 40, 80, 160])
+trials = 600
+rng_trials = np.random.default_rng(42)
+scatter_a = []
+for length in lengths:
+    time = np.arange(round(length/dt))*dt
+    noise = rng_trials.normal(0, sigma, (trials, time.size))
+    delta_a = 2*np.mean(noise*np.cos(2*np.pi*peak*time), axis=1)
+    scatter_a.append(rms(delta_a))
+scatter_a = np.array(scatter_a)
+predicted = sigma*np.sqrt(2*dt/lengths)
+slope = np.polyfit(np.log(lengths), np.log(scatter_a), 1)[0]
+assert abs(slope+.5) < .1
+np.testing.assert_allclose(scatter_a, predicted, rtol=.13)
+print('Показатель степени по опытам', number(slope, 2))
+```
+
+```{python}
+#| label: fig-noise-scaling
+#| fig-cap: 'Разброс косинусного коэффициента на частоте 0,3 Гц.'
+#| fig-alt: 'При увеличении длительности записи в четыре раза среднеквадратичная ошибка одного коэффициента уменьшается примерно вдвое.'
+fig, ax = plt.subplots(figsize=(7, 4.05))
+durations = np.linspace(9, 170, 400)
+ax.set_xscale('log', base=2)
+ax.set(xticks=lengths, xlim=(8.8, 177), ylim=(0, .39),
+       xlabel='Длительность записи, с', ylabel='Среднеквадратичная ошибка a, см')
+ticks(ax, 'x', 0)
+ticks(ax, 'y', 2)
+ax.plot(durations, sigma*np.sqrt(2*dt/durations), color=blue,
+        label=r'Расчёт  $\sigma\sqrt{2/N}$')
+ax.scatter(lengths, scatter_a, color=red, s=69, edgecolor='white',
+           zorder=5, label='600 опытов')
+for length, value in zip(lengths[[0, 2]], predicted[[0, 2]]):
+    note(ax, length*1.22, value+.023, number(value, 2)+' см', blue, fontsize=11)
+ax.legend(loc='upper right')
+plt.show()
+```
+
+## Дискретное преобразование Фурье
+
+### Прямой расчёт и обратная формула
+
+Объединим оба коэффициента каждой частоты в комплексную сумму и сохраним также постоянную часть. В прямом преобразовании оставим сумму без деления на $N$. Множитель $1/N$ войдёт в обратное преобразование
+
+$$
+X_k=\sum_{n=0}^{N-1}x_n e^{-2\pi i kn/N},\qquad
+x_n=\frac1N\sum_{k=0}^{N-1}X_k e^{2\pi i kn/N}.
+$$
+
+Чтобы проверить вторую формулу, подставим в неё первую и поменяем порядок сумм. Коэффициент при $x_j$ равен среднему значению $e^{2\pi i k(n-j)/N}$ по $k$. По ортогональности он равен единице при $n=j$ и нулю во всех остальных случаях.
+
+```{python}
+#| label: direct
+def dft(x):
+    x = np.asarray(x)
+    n = np.arange(len(x))
+    return np.array([np.sum(x*np.exp(-2j*np.pi*k*n/len(x)))
+                     for k in n])
+
+def inverse_dft(X):
+    return np.conj(dft(np.conj(X)))/len(X)
+```
+
+Сравним все комплексные коэффициенты с библиотечной функцией, затем выполним обратное преобразование. Для проверки нормировки используем полное равенство Парсеваля $\sum_k|X_k|^2=N\sum_n|x_n|^2$.
+
+```{python}
+#| label: direct-check
+X = dft(x)
+np.testing.assert_allclose(X, np.fft.fft(x), atol=2e-10)
+np.testing.assert_allclose(inverse_dft(X), x, atol=1e-10)
+np.testing.assert_allclose(np.sum(abs(X)**2), N*np.sum(x**2), rtol=1e-13)
+np.testing.assert_allclose(2*X[indices]/N, a-1j*b, atol=1e-12)
+print('Ошибка обратного преобразования', f'{rms(inverse_dft(X)-x):.2e}', 'см')
+```
+
+### Откуда берутся отрицательные частоты
+
+Коэффициент с номером $N-k$ отвечает вращению в противоположную сторону, так как $e^{-2\pi i n}=1$ при целом $n$. У вещественных данных $X_{N-k}=\overline{X_k}$. Одна гармоника амплитудой 5 см даёт два вклада по 2,5 см при делении модулей на $N$.
+
+```{python}
+#| label: fig-dft
+#| fig-cap: 'Одна волна в двустороннем спектре.'
+#| fig-alt: 'Три колебания за 10 секунд представлены двумя пиками высотой 2,5 см на частотах плюс и минус 0,3 Гц.'
+pair = np.array([N-12, 12])
+pair_freq = np.fft.fftfreq(N, dt)[pair]
+pair_amp = abs(dft(terms[2])[pair])/N
+np.testing.assert_allclose(pair_amp, 2.5)
+fig, (top, bottom) = panels((7, 4.35), share=False)
+time_axis(top, 0, 10, 2)
+top.plot(fine_t, fine_waves[2], color=ink)
+zero_line(top)
+top.set(ylim=(-6, 6), xlabel='Время, с', yticks=[-5, 0, 5])
+bottom.set(xlim=(-.6, .6), ylim=(0, 3.55), yticks=[0, 1, 2, 2.5],
+           ylabel=r'$|X_k|/N$, см', xlabel='Частота, Гц', xticks=np.arange(-2, 3)*.3)
+ticks(bottom)
+ticks(bottom, 'y')
+for k, fk, height, c in zip(pair, pair_freq, pair_amp, (red, blue)):
+    stems(bottom, fk, height, c, 3, 60)
+    note(bottom, fk, 3.14, f'k = {k}', c, weight='bold')
+plt.show()
+```
+
+## Как устроена FFT
+
+### Восемь коротких сумм
+
+Для движения поплавка мы вычисляли 320 комплексных сумм. Чтобы рассмотреть каждое слагаемое, возьмём учебный массив длины восемь. Обозначим множители в прямом преобразовании через $F_{kn}=e^{-2\pi i kn/8}$. Тогда $X=Fx$. Каждой ячейке матрицы соответствует единичная стрелка.
+
+```{python}
+#| label: fft-example
+short = np.array([3, 2, -1, -1, -1, 0, -1, -1])
+j8 = np.arange(8)
+matrix = np.exp(-2j*np.pi*np.outer(j8, j8)/8)
+exact8 = matrix@short
+np.testing.assert_allclose(exact8, dft(short), atol=1e-13)
+
+def canvas(width, height, size=(7.1, 4.15), equal=False):
+    fig, ax = plt.subplots(figsize=size)
+    ax.set(xlim=(0, width), ylim=(0, height))
+    if equal:
+        ax.set_aspect('equal')
+    ax.axis('off')
+    return fig, ax
+
+def label(ax, x, y, txt, c=ink, size=12, weight='normal'):
+    ax.text(x, y, txt, ha='center', va='center', color=c, fontsize=size,
+            fontweight=weight, zorder=9)
+
+def box(ax, x, y, value, w, h, c=blue, fill=None, size=13):
+    if fill is None:
+        fill = pale if c == blue else sand if c == red else '#eef3f6'
+    ax.add_patch(FancyBboxPatch((x-w/2, y-h/2), w, h, ec=c, fc=fill, lw=1.2,
+                                boxstyle='round,pad=0.01,rounding_size=0.085', zorder=6))
+    label(ax, x, y, value, c, size, 'bold')
+
+def phasor(ax, x, y, z, c, radius=.35, width=1.6):
+    d = radius*z
+    ax.add_patch(Circle((x, y), radius, ec='#c5d3dd', fc='white', lw=.7))
+    arrow(ax, (x-d.real*.51, y-d.imag*.51), (x+d.real, y+d.imag), c,
+          size=6+radius*8, lw=width)
+```
+
+```{python}
+#| label: fig-matrix
+#| fig-cap: 'Восемь строк прямого преобразования.'
+#| fig-alt: 'В каждой строке восемь единичных векторов. Строки с номерами один и пять выделены для сравнения.'
+fig, ax = canvas(13.45, 9.5, (6.8, 4.35), equal=True)
+label(ax, .72, 8.98, 'k  /  n', gray, 11)
+for n in j8:
+    label(ax, 2.24+n*1.50, 8.98, str(n), ink, 11, 'bold')
+for k in j8:
+    y = 8.0-k*1.05
+    selected = k in [1, 5]
+    if selected:
+        ax.add_patch(Rectangle((.02, y-.5), 13.35, 1, fc=pale))
+    label(ax, .7, y, str(k), blue if selected else ink, 12, 'bold')
+    for n in j8:
+        c = (blue if n%2==0 else red) if selected else '#748897'
+        phasor(ax, 2.24+n*1.5, y, matrix[k, n], c, .394, 1.65 if selected else 1.14)
+plt.show()
+```
+
+### Почему строки удобно считать парами
+
+Отношение элементов пятой и первой строк в столбце $n$ равно $e^{-2\pi i4n/8}=(-1)^n$. Каждый чётный столбец можно использовать дважды. У нечётного столбца меняется лишь знак.
+
+```{python}
+#| label: fig-sign
+#| fig-cap: 'Сравнение строк 1 и 5.'
+#| fig-alt: 'Синие стрелки в чётных столбцах совпадают, рыжие в нечётных направлены противоположно.'
+np.testing.assert_allclose(matrix[5], matrix[1]*(-1)**j8, atol=1e-13)
+fig, ax = canvas(14.55, 7.1, (7.5, 3.85), equal=True)
+label(ax, .72, 6.42, 'n', gray, 12)
+for n in j8:
+    col = 2.15+1.64*n
+    c = blue if n%2==0 else red
+    ax.add_patch(FancyBboxPatch((col-.7, 1.22), 1.4, 4.65, ec='none',
+                                fc=pale if n%2==0 else sand, boxstyle='round,pad=.02'))
+    label(ax, col, 6.42, str(n), c, 13, 'bold')
+    for k, y in [(1, 4.77), (5, 2.3)]:
+        phasor(ax, col, y, matrix[k, n], c, .57, 2.05)
+    label(ax, col, 3.55, '=' if n%2==0 else '−', c, 14, 'bold')
+label(ax, .66, 4.77, 'k = 1', ink, 11)
+label(ax, .66, 2.3, 'k = 5', ink, 11)
+label(ax, 3.76, .46, 'Чётные совпадают', blue, 12, 'bold')
+label(ax, 10.79, .46, 'Нечётные меняют знак', red, 12, 'bold')
+plt.show()
+```
+
+### Делим по чётности номера
+
+Разобьём восемь слагаемых на две группы. В чётных позициях $n=2m$ показатель принимает вид $-2\pi i km/4$. Это обычное ДПФ четырёх чисел. В нечётных позициях $n=2m+1$ остаётся общий множитель $W_k=e^{-2\pi i k/8}$.
+
+```{python}
+#| label: fig-split
+#| fig-cap: 'Две четвёрки исходных значений.'
+#| fig-alt: 'Отсчёты с чётными номерами дают 3, минус 1, минус 1, минус 1. Нечётные дают 2, минус 1, 0, минус 1.'
+fig, ax = canvas(16.6, 7.8, (7.35, 3.75))
+label(ax, 8.3, 7.36, 'Номера отсчётов и их значения', ink, 13, 'bold')
+for n in j8:
+    c = blue if n%2==0 else red
+    start = 1.30 + n*2
+    end = 1.1 + (n//2)*1.84 + 8.88*(n%2)
+    label(ax, start, 6.28, f'$x_{n}$', c)
+    box(ax, start, 5.22, number(short[n], 0), 1.45, 1.19, c)
+    arrow(ax, (start, 4.53), (end, 2.44), c, 10, 1.55)
+    box(ax, end, 1.79, number(short[n], 0), 1.45, 1.12, c)
+label(ax, 3.85, .45, 'Чётные номера', blue, 12, 'bold')
+label(ax, 12.72, .45, 'Нечётные номера', red, 12, 'bold')
+plt.show()
+```
+
+Для $k=1$ сдвиг на один шаг соответствует повороту на $-45^\circ$. По распределительному закону можно сначала сложить все вклады нечётной группы и лишь затем повернуть результат.
+
+```{python}
+#| label: fig-twiddle
+#| fig-cap: 'Поворот нечётной четвёрки в первой строке.'
+#| fig-alt: 'Углы направлений для номеров 1, 3, 5, 7 на 45 градусов по часовой стрелке дальше соответствующих чётных.'
+fig, axes = plt.subplots(1, 2, figsize=(7.1, 4.05))
+for ax, start, c in zip(axes, [0, 1], [blue, red]):
+    plane(ax, 1, 1.44)
+    for n in j8[start::2]:
+        z = matrix[1, n]
+        if start:
+            ref = matrix[1, n-1]
+            ax.plot([0, ref.real], [0, ref.imag], ls='--', color=blue, alpha=.5, lw=1.4)
+        arrow(ax, (0, 0), xy(z), c, 14, 2.1)
+        label(ax, *xy(1.23*z), f'n={n}', c, 11.5)
+    centered(ax, 1.025, ['Чётные номера', 'Поворот на −45°'][start], c,
+             weight='bold')
+axes[1].add_patch(Arc((0, 0), 1.04, 1.04, theta1=-45, theta2=0, ec=red, lw=1.4))
+arrow(axes[1], (.421, -.305), (.368, -.368), red, 9, 1.2)
+plt.show()
+```
+
+### Два выхода одной «бабочки»
+
+Пусть $E_k$ и $O_k$ обозначают ДПФ чётной и нечётной четвёрок. Второй выход отличается от первого знаком перед произведением $W_k O_k$. Для каждой пары выходов требуется всего один поворот, одно сложение и одно вычитание.
+
+```{python}
+#| label: fig-butterfly
+#| fig-cap: 'Одна «бабочка» FFT.'
+#| fig-alt: 'Верхняя ветвь передаёт чётную сумму на оба выхода. Повернутую нечётную сумму сверху прибавляют, а снизу вычитают.'
+fig, ax = canvas(15, 8, (7.05, 3.9))
+for y, symbol, c in [(6.2, '$E_k$', blue), (1.8, '$O_k$', red)]:
+    box(ax, 1.12, y, symbol, 1.83, 1.42, c, size=17)
+    arrow(ax, (2.12, y), (4.11, y), c, 13, 2)
+box(ax, 5.35, 6.2, '$E_k$', 2.35, 1.42, blue, size=17)
+box(ax, 5.35, 1.8, '$W_k O_k$', 2.35, 1.42, red, size=16)
+label(ax, 3.1, 1, r'$\times W_k$', red, 14)
+for y, sign, name in [(6.2, '+', '$X_k$'), (1.8, '−', '$X_{k+N/2}$')]:
+    arrow(ax, (6.58, 6.2), (10.02, y+.22), blue, 12, 2)
+    arrow(ax, (6.58, 1.8), (10.02, y-.22), red, 12, 2)
+    ax.add_patch(Circle((10.77, y), .74, ec=ink, fc='white', lw=1.4))
+    label(ax, 10.77, y, sign, ink, 19, 'bold')
+    arrow(ax, (11.57, y), (12.27, y), ink, 11, 1.7)
+    label(ax, 13.52, y, name, ink, 16)
+label(ax, 4.05, 3.96, 'Один поворот', red, 12, 'bold')
+plt.show()
+```
+
+```{python}
+#| label: butterfly-check
+even = dft(short[::2])
+odd = dft(short[1::2])
+W = np.exp(-2j*np.pi*np.arange(4)/8)
+rotated = W*odd
+combined = np.r_[even+rotated, even-rotated]
+np.testing.assert_allclose(even, [0, 4, 4, 4], atol=1e-13)
+np.testing.assert_allclose(odd, [0, 2, 4, 2], atol=1e-13)
+np.testing.assert_allclose(combined, exact8, atol=1e-13)
+print('Наибольшее расхождение', f'{max(abs(combined-exact8)):.2e}')
+```
+
+### От восьми отсчётов до одного
+
+Внутри каждой четвёрки заново отсчитаем позиции от нуля. Отсчёт $x_4$ занимает позицию 2 среди чётных, поэтому в очередном разбиении он окажется в одной паре с $x_0$. Снизу на дереве останутся одиночные значения. Их ДПФ равно им самим.
+
+```{python}
+#| label: fig-tree
+#| fig-cap: 'Разбиение до одиночных отсчётов.'
+#| fig-alt: 'На каждом уровне группы номеров разделены по чётности позиции внутри группы. Внизу виден порядок 0, 4, 2, 6, 1, 5, 3, 7.'
+fig, ax = canvas(16, 8.65, (7.5, 4))
+groups = [j8]
+for depth in range(4):
+    width = 16/len(groups)
+    y = 7.82-depth*2.35
+    for j, group in enumerate(groups):
+        xmid = (j+.5)*width
+        c = ink if depth == 0 else (blue if j<len(groups)/2 else red)
+        if depth:
+            parent = (2*(j//2)+1)*width
+            arrow(ax, (parent, y+1.75), (xmid, y+.65), c, 10, 1.4)
+        txt = '  '.join(map(str, group))
+        box(ax, xmid, y, txt, min(width*.79, len(group)*1.12+.32),
+            1.06, c, size=12.5)
+    if depth<3:
+        groups = [part for group in groups for part in (group[::2], group[1::2])]
+order = np.concatenate(groups)
+np.testing.assert_array_equal(order, [0, 4, 2, 6, 1, 5, 3, 7])
+plt.show()
+```
+
+### Проследим путь к строкам 1 и 5
+
+ДПФ двух чисел $u,v$ даёт $u+v$ и $u-v$. Нас интересует выход с номером 1 каждой пары. Четвёрки получаются из этих разностей поворотом на $-90^\circ$, то есть умножением второго вклада на $-i$.
+
+```{python}
+#| label: fig-partials
+#| fig-cap: 'От пар к двум коэффициентам четвёрок.'
+#| fig-alt: 'Из разностей 4 и 0 получаем E с индексом 1, из разностей 2 и 0 получаем O с индексом 1.'
+diffs = short[order[::2]]-short[order[1::2]]
+np.testing.assert_array_equal(diffs, [4, 0, 2, 0])
+fig, ax = canvas(16, 8, (7.1, 3.85))
+for j, val in enumerate(diffs):
+    xpos = 2+4*j
+    p, q = order[2*j:2*j+2]
+    c = blue if j<2 else red
+    label(ax, xpos, 7.42, f'$x_{p}-x_{q}$', c, 14)
+    right_term = str(short[q]) if short[q]>=0 else f'({short[q]})'
+    box(ax, xpos, 6, '$'+f'{short[p]}-{right_term}$', 3.38, 1.39, c, size=14)
+    arrow(ax, (xpos, 5.21), (xpos, 4.55), c, 11, 1.65)
+    box(ax, xpos, 3.84, str(val), 1.58, 1.26, c, size=14)
+    arrow(ax, (xpos, 3.15), (4+8*(j//2)+(-1 if j%2==0 else 1), 1.93), c, 12, 1.7)
+box(ax, 4, 1.07, r'$E_1=4-i\cdot 0=4$', 6.6, 1.56, blue, size=14)
+box(ax, 12, 1.07, r'$O_1=2-i\cdot 0=2$', 6.6, 1.56, red, size=14)
+plt.show()
+```
+
+Теперь длина равна восьми. Повернём $O_1=2$ на $-\pi/4$. Получится $\sqrt2(1-i)$. Отложим этот вектор из точки $E_1=4$ сначала с плюсом, затем с минусом. Середина отрезка между ответами должна попасть в $E_1$.
+
+```{python}
+#| label: fig-vector-pair
+#| fig-cap: 'Геометрическая проверка пары выходов.'
+#| fig-alt: 'Вектор из точки 4 направлен вправо вниз к первому ответу и влево вверх ко второму.'
+fig, ax = plt.subplots(figsize=(7.1, 4.35))
+ax.set(xlim=(-.32, 6.6), ylim=(-2.07, 2.14), aspect='equal',
+       xticks=np.arange(7), yticks=[-2, -1, 0, 1, 2], xlabel='Действительная часть',
+       ylabel='Мнимая часть')
+zero_line(ax)
+ax.axvline(0, color=gray, lw=1)
+origin = even[1]
+arrow(ax, (0, 0), xy(origin), blue, 16, 2.6)
+note(ax, 1.51, -.39, '$E_1=4$', blue, fontsize=13)
+for idx, sign in [(1, '+'), (5, '−')]:
+    end = combined[idx]
+    arrow(ax, xy(origin), xy(end), red, 15, 2.3)
+    note(ax, end.real, end.imag*1.23, f'$X_{idx}$', red, fontsize=14)
+    note(ax, 4.08+(1.46 if idx==1 else -1.46), end.imag*.35,
+         sign+'$W_1O_1$', red, fontsize=11)
+ax.scatter(*xy(origin), s=47, color=blue, zorder=8)
+assert np.isclose((combined[1]+combined[5])/2, even[1])
+plt.show()
+```
+
+### Четыре пары выходов
+
+В каждой строке таблицы одна «бабочка». Выходы одной пары разнесены на четыре позиции. У сопряжённых коэффициентов другое правило, сумма их индексов равна восьми. Сравните $X_1$ с $X_5$ и $X_7$.
+
+```{python}
+#| label: pair-results
+def complex_text(z):
+    def part(v):
+        return number(v, 2).rstrip('0').rstrip(',')
+    if abs(z.imag)<1e-12:
+        return part(z.real)
+    sign = '+' if z.imag>0 else '−'
+    return part(z.real)+sign+part(abs(z.imag))+'i'
+
+np.testing.assert_allclose(combined[1:], np.conj(combined[:0:-1]), atol=1e-13)
+show_table(['k', 'Eₖ', 'Oₖ', 'Xₖ', 'Xₖ₊₄'],
+           [[k, *map(complex_text, [even[k], odd[k], combined[k], combined[k+4]])]
+            for k in range(4)])
+```
+
+### Сколько нужно действий
+
+Расположим входы в порядке листьев дерева. Каждый следующий слой соединяет два коротких преобразования. Сначала получим четыре пары, затем две четвёрки и наконец один спектр длины восемь. Выделим путь к выходам 1 и 5. В слое с шагом $s$ у каждой позиции есть второй вход, номер которого отличается соответствующим двоичным разрядом. В Python это операция `^`.
+
+```{python}
+#| label: fig-network
+#| fig-cap: 'Три уровня по четыре «бабочки».'
+#| fig-alt: 'Слева отсчёты в порядке листьев дерева, справа восемь выходов. Выделены вычисления, ведущие к выходам 1 и 5.'
+fig, ax = canvas(16, 9.75, (7.45, 4.54))
+cols = np.linspace(1.7, 14, 4)
+ys = 7.93-1.04*j8
+needed = [set(j8), {1, 3, 5, 7}, {1, 5}, {1, 5}]
+for col, title in zip(cols, ['Вход', 'Пары', 'Четвёрки', 'Восьмёрка']):
+    label(ax, col, 9.1, title, ink, 11.6, 'bold')
+for stage, step in enumerate([1, 2, 4], 1):
+    for dst in j8:
+        for src in [dst, dst ^ step]:
+            active = dst in needed[stage]
+            c = blue if src<4 else red
+            ax.plot(cols[stage-1:stage+1], [ys[src], ys[dst]],
+                    color=c if active else '#c6d1d8', lw=1.85 if active else 1,
+                    zorder=4 if active else 2)
+for stage, col in enumerate(cols):
+    for j in j8:
+        c = (green if stage==3 else (blue if j<4 else red)) if j in needed[stage] else gray
+        ax.scatter(col, ys[j], color=c, edgecolor='white', s=50, zorder=6)
+        if stage==0:
+            label(ax, .7, ys[j], f'$x_{order[j]}$', c, 12)
+        if stage==3:
+            label(ax, 15.13, ys[j], f'$X_{j}$', c, 12.5)
+plt.show()
+```
+
+Каждая «бабочка» соединяет два входа и даёт два выхода. На каждом уровне $N/2$ таких операций. Длина удваивается $\log_2N$ раз. Получаем $N\log_2N$ комплексных сложений и вычитаний, тогда как прямому алгоритму нужно $N(N-1)$ сложений. Ещё приходится вычислять повороты и умножать на них.
+
+### Рекурсивная реализация
+
+Передаём одномерный массив NumPy. При длине один возвращаем исходное значение. Всякая другая длина должна делиться пополам на каждом шаге. Поэтому эта короткая программа подходит для степеней двойки. Для записи поплавка из 320 значений будем использовать библиотечную функцию.
+
+```{python}
+#| label: fft-code
+def fft(x):
+    n = len(x)
+    if n == 1:
+        return x
+    if n == 0 or n % 2:
+        raise ValueError('Нужна степень двух')
+    E = fft(x[::2])
+    O = fft(x[1::2])
+    W = np.exp(-2j*np.pi*np.arange(n//2)/n)
+    p = W*O
+    return np.r_[E+p, E-p]
+```
+
+### Точность и устойчивость
+
+Проверим комплексные результаты для разных длин, включая массив из одного элемента. Сделаем и обратное преобразование. Для добавки $\delta x$ к сигналу равенство Парсеваля даёт $\|\delta X\|_2/\|X\|_2=\|\delta x\|_2/\|x\|_2$. Это оценка для всего вектора. Если отдельный коэффициент близок к нулю, его относительная ошибка может оказаться большой.
+
+```{python}
+#| label: verify-fft
+np.testing.assert_allclose(fft(short), exact8, rtol=0, atol=1e-13)
+rng_test = np.random.default_rng(23)
+for n in 2**np.arange(10):
+    data = rng_test.normal(size=n)+1j*rng_test.normal(size=n)
+    fast = fft(data)
+    np.testing.assert_allclose(fast, np.fft.fft(data), atol=1e-12)
+    np.testing.assert_allclose(fast, dft(data), atol=2e-10)
+    np.testing.assert_allclose(np.conj(fft(np.conj(fast)))/n, data, atol=1e-12)
+    delta = 1e-5*rng_test.normal(size=n)
+    np.testing.assert_allclose(rms(fft(delta))/rms(fast), rms(delta)/rms(data))
+try:
+    fft(np.ones(6))
+except ValueError:
+    print('Проверка длины работает')
+else:
+    raise AssertionError('Ошибка проверки длины')
+```
+
+### Измерение времени
+
+Для каждого размера применим три алгоритма к одинаковым данным. Предварительно выполним один вызов и возьмём наименьшее время из трёх серий. Быструю библиотечную функцию измерим по многим вызовам, чтобы уменьшить влияние разрешения часов. Время подготовки данных в замер не входит.
+
+```{python}
+#| label: benchmark
+sizes = 2**np.arange(6, 12)
+methods = [dft, fft, np.fft.fft]
+timings = np.empty((len(methods), len(sizes)))
+for j, n in enumerate(sizes):
+    data = rng_test.normal(size=n)
+    for i, method in enumerate(methods):
+        method(data)
+        count = 100 if i == 2 else 1
+        elapsed = repeat(lambda: method(data), number=count, repeat=3)
+        timings[i, j] = 1000*min(elapsed)/count
+assert np.all(timings>0)
+```
+
+```{python}
+#| label: fig-time
+#| fig-cap: 'Время расчёта полного спектра в миллисекундах.'
+#| fig-alt: 'При удвоении длины массива время прямого расчёта растёт быстрее времени FFT. На графике сравниваются три реализации.'
+fig, ax = plt.subplots(figsize=(7.15, 4.12))
+for row, c, method in zip(timings, [red, blue, green],
+                           ['Прямая сумма', 'FFT на Python', 'FFT из NumPy']):
+    ax.loglog(sizes, row, 'o-', color=c, lw=2, label=method, ms=6)
+ax.set(xlabel='Число отсчётов N', ylabel='Время, мс',
+       xticks=sizes, xlim=(56, 2330))
+ax.xaxis.set_minor_locator(FixedLocator([]))
+ticks(ax, 'x', 0)
+ax.legend(loc='lower left', ncol=3, bbox_to_anchor=(-.01, 1), borderaxespad=0,
+          handlelength=1.6, columnspacing=1.2)
+plt.show()
+```
+
+## Спектр вещественной записи
+
+У вещественных данных функция `rfft` оставляет только один коэффициент каждой сопряжённой пары. Для получения амплитуд делим модули на длину записи и удваиваем внутренние значения. Постоянная часть остаётся без удвоения. Последняя точка при чётной длине тоже одиночная, потому что её множители равны $(-1)^n$.
+
+```{python}
+#| label: amplitude-code
+def spectrum(x, dt):
+    n = len(x)
+    f = rfftfreq(n, dt)
+    A = np.abs(rfft(x))/n
+    A[1:(n+1)//2] *= 2
+    return f, A
+
+f, A_after = spectrum(after-after.mean(), dt)
+```
+
+Сравним с прямой проверкой всех внутренних частот. Отдельно проверим крайние значения на чётной и нечётной сетках. На нечётной сетке последняя положительная частота имеет пару.
+
+```{python}
+#| label: amplitude-check
+np.testing.assert_allclose(A_after[bins], amp_after, atol=1e-12)
+for n in [15, 16]:
+    edge = 2+3*np.cos(2*np.pi*(n//2)*np.arange(n)/n)
+    _, edge_amp = spectrum(edge, dt)
+    np.testing.assert_allclose(edge_amp[[0, -1]], [2, 3], atol=1e-12)
+show_table(['k', 'f, Гц', 'A, см'],
+           [[k, number(f[k], 1), number(A_after[k], 2)] for k in strong])
+```
+
+## Что ограничивает измерение частоты
+
+### Алиасинг при редких отсчётах
+
+Временно вернём идеальный датчик. Запишем по одной точке в секунду. Для целого $n$ углы $2\pi\cdot0{,}7n$ и $-2\pi\cdot0{,}3n$ различаются на $2\pi n$. Косинусы совпадают. Даже бесконечно длинная запись с тем же шагом не позволит различить эти два случая.
+
+Для ограниченного по частотам сигнала с верхней частотой $f_{\max}$ берём $f_s=1/\Delta t>2f_{\max}$. Перед уменьшением частоты дискретизации удаляем фильтром составляющие выше новой границы $f_s/2$.
+
+```{python}
+#| label: fig-alias
+#| fig-cap: 'Два разных движения с одинаковыми отсчётами.'
+#| fig-alt: 'Косинусы с частотами 0,7 и 0,3 Гц пересекаются в каждой целой секунде.'
+def cosine(time, frequency):
+    return np.cos(2*np.pi*frequency*time)
+
+slow_t = np.arange(11)
+np.testing.assert_allclose(cosine(slow_t, .7), cosine(slow_t, .3), atol=1e-13)
+fig, ax = plt.subplots(figsize=(7.1, 4))
+time_axis(ax, 0, 10, 1)
+ax.set(xlabel='Время, с', ylim=(-1.27, 1.27), yticks=[-1, 0, 1])
+zero_line(ax)
+ax.plot(fine_t, cosine(fine_t, .7), color=red, lw=1.8, label='0,7 Гц')
+ax.plot(fine_t, cosine(fine_t, .3), color=blue, lw=2.2, label='0,3 Гц')
+ax.scatter(slow_t, cosine(slow_t, .3), color=ink, s=56, edgecolor='white',
+           zorder=5, label='Раз в секунду', clip_on=False)
+ax.legend(ncol=3, loc='lower center', bbox_to_anchor=(.5, 1))
+plt.show()
+```
+
+### Если на участке укладывается 12,5 периода
+
+Вернёмся к восьми измерениям в секунду. Сравним две отдельные гармоники одинаковой амплитуды. За 40 с первая завершит 12 периодов, вторая 12,5. В ДПФ участок периодически повторяется. Посмотрим на место соединения двух копий.
+
+```{python}
+#| label: leak-data
+on_grid = 5*cosine(t, .3)
+off_grid = 5*cosine(t, .3125)
+f, A_on = spectrum(on_grid, dt)
+_, A_off = spectrum(off_grid, dt)
+assert np.isclose(A_on[12], 5)
+assert number(A_off.max(), 2) == '3,24'
+print('Максимальный отсчёт вне узла', number(A_off.max(), 2), 'см')
+```
+
+```{python}
+#| label: fig-leak
+#| fig-cap: 'Стык соседних копий и спектральная утечка.'
+#| fig-alt: 'У первой волны гладкий стык и один ненулевой пик. У второй скачок на стыке и целая группа пиков.'
+fig, axes = plt.subplots(2, 2, figsize=(7.65, 4.65))
+for j, (fj, values, c, cycles) in enumerate(zip([.3, .3125], [A_on, A_off],
+                                                [blue, red], ['12', '12,5'])):
+    top, bottom = axes[:, j]
+    u = np.linspace(0, 4, 321)
+    top.axvspan(40, 44, color='#edf2f6')
+    top.plot(T-u, 5*cosine(T-u, fj), color=c)
+    top.plot(T+u, 5*cosine(u, fj), color=c)
+    top.vlines(40, 5*cosine(T, fj), 5, colors=red, ls='--', lw=2)
+    top.set(title=cycles+' '+('периодов' if j==0 else 'периода'), xlim=(36, 44),
+            xticks=[36, 38, 40, 42, 44], xlabel='Время, с', ylim=(-6, 6), yticks=[-5, 0, 5])
+    use = (f>=.1) & (f<=.5)
+    stems(bottom, f[use], values[use], c, 1.8, 24)
+    bottom.axvline(fj, lw=1.1, ls=':', color=ink)
+    bottom.set(xlim=(.085, .515), ylim=(-.22, 5.6), xticks=np.arange(1, 6)*.1,
+               yticks=[0, 2, 4], xlabel='Частота, Гц')
+    ticks(bottom)
+axes[0, 0].set_ylabel('x, см')
+axes[1, 0].set_ylabel('A, см')
+plt.show()
+```
+
+### Окно Ханна
+
+Когда частота лежит между узлами, равенство $q^N=1$ в доказательстве ортогональности нарушается. Дальние частоты тоже получают вклад. Ослабим влияние краёв, умножив отсчёты на периодическое окно
+$w_n=(1-\cos(2\pi n/N))/2$. После умножения на окно разделим амплитуды на среднее окна. Для изолированной гармоники на внутреннем узле вдали от границ спектра это возвращает правильный масштаб.
+
+```{python}
+#| label: window-code
+def hann(n):
+    return (1-np.cos(2*np.pi*np.arange(n)/n))/2
+
+def windowed(x, dt):
+    w = hann(len(x))
+    f, A = spectrum(w*x, dt)
+    return f, A/w.mean()
+
+w = hann(N)
+_, A_hann = windowed(off_grid, dt)
+_, A_check = windowed(on_grid, dt)
+assert np.isclose(A_check[12], 5)
+assert number(A_hann.max(), 2) == '4,24'
+print('Максимум с окном', number(A_hann.max(), 2), 'см')
+```
+
+```{python}
+#| label: fig-hann
+#| fig-cap: 'Окно ослабляет далёкие пики.'
+#| fig-alt: 'Сверху амплитуда волны уменьшается у краёв. Внизу на логарифмической шкале виден спад боковых пиков после умножения на окно.'
+fig, (top, bottom) = panels((7.2, 4.5), share=False, heights=(1, 1.2))
+time_axis(top, 0, 40, 5)
+top.plot(t, w*off_grid, color=blue, lw=1.6)
+top.plot(t, 5*w, color=red, ls='--', lw=1.25)
+top.plot(t, -5*w, color=red, ls='--', lw=1.25)
+top.set(ylim=(-5.8, 5.8), xlabel='Время, с', yticks=[-5, 0, 5])
+for values, c, name in [(A_off, red, 'Без окна'), (A_hann, blue, 'Окно Ханна')]:
+    bottom.semilogy(f, values, 'o-', color=c, lw=1.55, ms=3.8, label=name)
+bottom.axvline(.3125, color=gray, ls=':', lw=1.1)
+bottom.set(xlim=(0, 1), ylim=(1e-5, 12), yticks=[1e-4, .01, 1],
+           ylabel='A, см', xlabel='Частота, Гц')
+ticks(bottom)
+bottom.legend(loc='upper right', fontsize=10)
+plt.show()
+```
+
+### Разрешение близких частот
+
+За подавление далёких пиков приходится платить расширением основного пика. Возьмём две гармоники амплитудой 4 см. Разность частот $0{,}025$ Гц при длительности 40 с равна одному шагу сетки. Увеличим длительность в четыре раза при прежнем шаге по времени. Сравним спектры в одних границах. Знак второй волны задаёт её начальную фазу.
+
+```{python}
+#| label: fig-resolution
+#| fig-cap: 'Одинаковые волны при двух длительностях измерения.'
+#| fig-alt: 'За 40 секунд соседние пики сливаются, за 160 секунд между ними появляется провал.'
+fig, axes = panels((7.15, 4.3))
+for ax, length in zip(axes, [40, 160]):
+    u = np.arange(0, length, dt)
+    signal = 4*(cosine(u, .3)-cosine(u, .325))
+    fu, Au = windowed(signal, dt)
+    pick = (fu>=.19) & (fu<=.44)
+    for fj in (.3, .325):
+        ax.axvline(fj, ls='--', lw=1.15, color=red)
+    stems(ax, fu[pick], Au[pick], blue, 2, 27)
+    ax.plot(fu[pick], Au[pick], color=blue, lw=1.25, alpha=.68)
+    ax.set(title=f'{length} с'+'     Δf = '+number(1/length, 5).rstrip('0')+' Гц',
+           ylabel='A, см', xlim=(.2, .425), ylim=(-.28, 6.65), yticks=[0, 2, 4, 6],
+           xticks=[.2, .25, .3, .325, .375, .425])
+    ticks(ax, places=3)
+    if length==160:
+        np.testing.assert_allclose(Au[[48, 52]], [4, 4])
+axes[1].set_xlabel('Частота, Гц')
+plt.show()
+```
+
+## Сглаживание и свёртка
+
+### Три соседних отсчёта
+
+Снова возьмём показания реального датчика после вычитания среднего. Чтобы сгладить отдельный выброс, усредним три соседних значения, придав центральному двойной вес. Применим это правило ко всем точкам
+$$y_n=\frac{x_{n-1}+2x_n+x_{n+1}}4.$$
+Сдвиг `np.roll(x, 1)` помещает на место $n$ прежнее значение $x_{n-1}$. В начале записи он берёт последний элемент. Так мы задаём периодические границы.
+
+```{python}
+#| label: smooth-code
+measured = after-after.mean()
+left = np.roll(measured, 1)
+right = np.roll(measured, -1)
+smooth = (left+2*measured+right)/4
+```
+
+```{python}
+#| label: fig-smooth
+#| fig-cap: 'Одни и те же коэффициенты для каждого положения тройки.'
+#| fig-alt: 'Для 43-го индекса соседние точки входят с весами одна четверть, одна вторая и одна четверть. Снизу показано сглаживание записи.'
+fig, (top, bottom) = panels((7.15, 4.03), share=False, heights=(.82, 1.25))
+top.set(xlim=(0, 12), ylim=(0, 3.2))
+top.axis('off')
+center = 43
+for j, weight in enumerate(['1/4', '1/2', '1/4']):
+    n = center+j-1
+    pos = 1.52+j*3
+    label(top, pos, 2.67, f'$x_{{{n}}}$', ink, 13)
+    box(top, pos, 1.35, weight, 2.28, 1.49, blue if j!=1 else red, size=14)
+    label(top, pos+1.5, 1.35, '+' if j<2 else '→', ink, 17)
+box(top, 10.52, 1.35, '$y_{43}$', 2.17, 1.49, green, size=15)
+time_axis(bottom, 3, 8, 1)
+bottom.plot(t, measured, '.-', color=red, lw=1.26, ms=6, label='Датчик')
+bottom.plot(t, smooth, color=blue, lw=2.2, label='После сглаживания')
+bottom.axvspan(t[42], t[44], color=pale)
+bottom.scatter(t[43], smooth[43], s=56, color=green, zorder=5, edgecolor='white')
+bottom.set(xlabel='Время, с', ylim=(-23, 9))
+bottom.legend(loc='lower left', ncol=2, bbox_to_anchor=(0, 1), borderaxespad=0)
+plt.show()
+```
+
+### Как действует ядро на гармонику
+
+Циклическая свёртка записывается как $y_n=\sum_m g_m x_{(n-m)\bmod N}$. Подставим её в прямое ДПФ. Заменив $n$ на $j+m$ по модулю $N$, получаем
+
+$$Y_k=\left(\sum_m g_m e^{-2\pi i km/N}\right)
+       \left(\sum_j x_j e^{-2\pi i kj/N}\right)=G_k X_k.$$
+
+Коэффициент $g_0$ умножает центральное показание. Соседи отвечают индексам $1$ и $-1$. Их вклады дают
+$G(f)=(2+2\cos(2\pi f\Delta t))/4=\cos^2(\pi f\Delta t)$.
+
+```{python}
+#| label: conv-code
+g = np.zeros(N)
+g[0] = 1/2
+g[1] = g[-1] = 1/4
+filtered = irfft(rfft(g)*rfft(measured), n=N)
+```
+
+```{python}
+#| label: fig-response
+#| fig-cap: 'Доля амплитуды после сглаживания.'
+#| fig-alt: 'Медленные колебания почти сохраняются. На 2 Гц остаётся половина амплитуды, на 4 Гц она обращается в ноль.'
+response = np.cos(np.pi*f*dt)**2
+np.testing.assert_allclose(rfft(g), response, atol=1e-13)
+assert max(abs(filtered-smooth))<1e-12
+fig, ax = plt.subplots(figsize=(7, 4))
+ax.plot(f, response, color=blue, lw=2.8)
+ax.set(xlim=(0, 4), ylim=(-.07, 1.12), ylabel='Доля амплитуды', xlabel='Частота, Гц',
+       xticks=np.arange(5), yticks=[0, .25, .5, .75, 1])
+ticks(ax, 'y', 2)
+for fj, fraction, pos, txt in [(0, 1, (.63, 1.02), 'Сохраняется'),
+                              (2, .5, (2.66, .64), 'Половина'),
+                              (4, 0, (3.57, .22), 'Ноль')]:
+    ax.plot([0, fj, fj], [fraction, fraction, 0], color=gray, ls=':', lw=1.3)
+    ax.scatter(fj, fraction, color=red, s=66, edgecolor='white', zorder=5, clip_on=False)
+    note(ax, *pos, txt, red, weight='bold')
+plt.show()
+```
+
+### Если концы записи не соединены
+
+Для короткой тройки сдвиги требуют $O(N)$ действий. Для ядра длины $L$ прямая свёртка стоит $O(NL)$. При длинном ядре полезно дополнить оба массива нулями до длины хотя бы $N+L-1$ и воспользоваться FFT. Это даёт линейную свёртку за $O((N+L)\log(N+L))$ действий. В режиме `full` первое значение ответа относится к началу перекрытия ядра и записи.
+
+```{python}
+#| label: linear-check
+kernel = np.array([.25, .5, .25])
+n_full = N+len(kernel)-1
+linear = irfft(rfft(measured, n_full)*rfft(kernel, n_full), n=n_full)
+reference = np.convolve(measured, kernel, mode='full')
+np.testing.assert_allclose(linear, reference, rtol=0, atol=1e-12)
+np.testing.assert_allclose(linear[2:-2], smooth[1:-1], atol=1e-12)
+print('Ошибка циклической свёртки', f'{max(abs(filtered-smooth)):.2e}', 'см')
+print('Ошибка линейной свёртки', f'{max(abs(linear-reference)):.2e}', 'см')
+```
+
+## Скорость поплавка
+
+### Аналитический ответ
+
+На гребне скорость равна нулю. Через четверть периода поплавок быстрее всего движется вниз. Для проверки численного метода продифференцируем каждое слагаемое модели
+
+$$
+\frac{d}{dt}\left[a_j\cos(2\pi f_jt)+b_j\sin(2\pi f_jt)\right]
+=2\pi f_j\left[-a_j\sin(2\pi f_jt)+b_j\cos(2\pi f_jt)\right].
+$$
+
+Постоянная высота 120 см исчезает при дифференцировании. Сохраним скорость для каждой волны и их сумму для второго участка.
+
+```{python}
+#| label: speed-exact
+omega = 2*np.pi*freq_true[:, None]
+v_parts = omega*(-a_true[:, None]*np.sin(phase)+b_true[:, None]*np.cos(phase))
+v_exact = v_parts.sum(axis=0)
+assert number(max(abs(v_parts[0])), 2) == '7,54'
+```
+
+```{python}
+#| label: fig-speed
+#| fig-cap: 'Отклонение и скорость на одной волне.'
+#| fig-alt: 'На гребне скорость равна нулю. В момент 2,5 секунды при движении вниз она равна минус 7,54 сантиметра в секунду.'
+fig, axes = panels((7.15, 4.2))
+quarter = round(2.5/dt)
+for ax, values, ylabel, c, bound in zip(axes, [terms[0], v_parts[0]],
+        ['x, см', 'v, см/с'], [blue, red], [15, 10]):
+    time_axis(ax, 0, 15, 2.5, ylabel)
+    ax.set_ylim(-bound, bound)
+    zero_line(ax)
+    ax.axvline(2.5, color=gray, ls='--', lw=1.35)
+    ax.plot(t, values, color=c, lw=2.3)
+    ax.scatter([0, 2.5], values[[0, quarter]], color=c, s=52,
+               edgecolor='white', clip_on=False, zorder=5)
+axes[1].set_xlabel('Время, с')
+note(axes[0], 1.33, 12.5, 'Гребень', blue, fontsize=11)
+note(axes[1], 2.5, -4.1, '−7,54 см/с', red, fontsize=11)
+plt.show()
+```
+
+### Дифференцирование гармоник
+
+У комплексной экспоненты $\frac{d}{dt}e^{2\pi ift}=2\pi ife^{2\pi ift}$. Каждый коэффициент спектра умножим на $2\pi if$ и выполним обратную FFT. Так получим производную периодического тригонометрического интерполянта в узлах сетки.
+
+На чётной сетке последний коэффициент `rfft` описывает чередующийся косинус. Его производная пропорциональна $\sin(\pi n)=0$ в узлах. На нечётной сетке у последнего коэффициента есть сопряжённая пара, и обнулять его нельзя.
+
+```{python}
+#| label: speed-code
+def velocity(x, dt):
+    n = len(x)
+    f = rfftfreq(n, dt)
+    V = 2j*np.pi*f*rfft(x)
+    if n % 2 == 0:
+        V[-1] = 0
+    return irfft(V, n=n)
+```
+
+Для идеального датчика все пять частот лежат на сетке и ниже границы Найквиста. В точной арифметике ответ совпадает с аналитической производной. Проверим также обе границы спектра и последний узел нечётной сетки.
+
+```{python}
+#| label: speed-check
+v_clean = velocity(ideal_after, dt)
+assert rms(v_clean-v_exact)<1e-10
+np.testing.assert_allclose(velocity((-1.)**np.arange(16), dt), 0, atol=1e-12)
+u = np.arange(15)*dt
+nu = 7/(15*dt)
+np.testing.assert_allclose(velocity(cosine(u, nu), dt),
+                           -2*np.pi*nu*np.sin(2*np.pi*nu*u), atol=1e-12)
+print('Ошибка скорости для идеального датчика', f'{rms(v_clean-v_exact):.2e}', 'см/с')
+```
+
+### Почему небольшие ошибки высоты становятся заметны в скорости
+
+Модуль множителя $2\pi if$ растёт с частотой. Например, ошибка высоты амплитудой 1 см на частоте 3 Гц даёт ошибку скорости амплитудой $6\pi$ см/с. Сравним две оценки. Сначала возьмём все частоты показаний прибора, затем только пять сильнейших внутренних пиков. Для этого опыта число волн известно.
+
+```{python}
+#| label: select-peaks
+Y = rfft(measured)
+top5 = np.argsort(abs(Y[1:-1]))[-5:]+1
+kept = np.zeros_like(Y)
+kept[top5] = Y[top5]
+restored = irfft(kept, n=N)
+v_all = velocity(measured, dt)
+v_five = velocity(restored, dt)
+np.testing.assert_array_equal(np.sort(top5), strong)
+np.testing.assert_allclose(restored, fit_x, atol=1e-12)
+v_errors = [rms(v-v_exact) for v in [v_all, v_five]]
+assert [number(e, 2) for e in v_errors] == ['29,97', '0,46']
+print('Все частоты', number(v_errors[0], 2), 'см/с')
+print('Пять пиков', number(v_errors[1], 2), 'см/с')
+```
+
+```{python}
+#| label: fig-velocity-noise
+#| fig-cap: 'Скорость по показаниям с шумом.'
+#| fig-alt: 'Сверху результат с полной полосой частот, снизу по пяти пикам. Чёрный пунктир в обоих случаях показывает аналитическую скорость.'
+fig, axes = panels((7.15, 4.32))
+for ax, values, c, title, err in zip(axes, [v_all, v_five], [red, blue],
+        ['Все частоты', 'Пять пиков'], v_errors):
+    time_axis(ax, 0, 12, 2, 'v, см/с')
+    zero_line(ax)
+    ax.set(title=title, ylim=(-90, 90), yticks=[-60, 0, 60])
+    ax.plot(t, values, color=c, lw=1.7 if c==red else 2.8)
+    ax.plot(t, v_exact, color=ink, ls='--', lw=1.6)
+    ax.text(1, 1.065, 'Ошибка '+number(err, 2)+' см/с', ha='right',
+            transform=ax.transAxes, fontsize=11, color=c, weight='bold')
+axes[1].set_xlabel('Время, с')
+plt.show()
+```
+
+## Ответ для поплавка
+
+Вернёмся к вопросу в начале занятия. Мы нашли наибольший прирост амплитуды на частоте $0{,}3$ Гц. Оставим в спектре второй записи один комплексный коэффициент. Сопряжённый коэффициент добавит `irfft`. Восстановленная составляющая сохраняет и амплитуду, и фазу, которую теряет график модулей.
+
+Сравним извлечённую волну с тем слагаемым, которое вводили в самом начале при создании данных. Это позволяет отдельно измерить ошибку извлечения.
+
+```{python}
+#| label: final-answer
+k_peak = bins[imax]
+one_peak = np.zeros_like(Y)
+one_peak[k_peak] = Y[k_peak]
+isolated = irfft(one_peak, n=N)
+extracted_amp = 2*abs(Y[k_peak])/N
+extracted_phase = -np.angle(Y[k_peak])
+fit_wave = extracted_amp*np.cos(2*np.pi*peak*t-extracted_phase)
+np.testing.assert_allclose(isolated, fit_wave, atol=1e-12)
+assert number(rms(isolated-terms[2]), 2) == '0,11'
+print('Частота', number(peak, 1), 'Гц')
+print('Период', number(1/peak, 2), 'с')
+print('Амплитуда', number(extracted_amp, 2), 'см')
+print('Фаза', number(extracted_phase, 2), 'рад')
+print('Ошибка восстановления', number(rms(isolated-terms[2]), 2), 'см')
+```
+
+```{python}
+#| label: fig-final
+#| fig-cap: 'Что удалось извлечь из записи у причала.'
+#| fig-alt: 'Вверху показания после прохода катера, внизу одна восстановленная волна и известная составляющая модели. Видны три периода за десять секунд.'
+fig, (top, bottom) = panels((7.15, 4.3))
+for ax in [top, bottom]:
+    time_axis(ax, 0, 10, 1)
+    zero_line(ax)
+top.set(title='Показания после вычитания уровня воды', ylim=(-26, 29),
+        yticks=[-20, 0, 20])
+top.plot(t, measured, '.-', color=red, lw=1.45, ms=4.5)
+bottom.set(ylim=(-6.55, 6.55), yticks=[-5, 0, 5], xlabel='Время, с')
+bottom.plot(t, isolated, color=blue, lw=3, label='Волна из записи')
+bottom.plot(fine_t, fine_waves[2], color=ink, ls='--', lw=1.65, label='Волна в модели')
+bottom.legend(loc='lower left', ncol=2, bbox_to_anchor=(0, 1), borderaxespad=0)
+plt.show()
+```
+
+За десять секунд эта составляющая проходит три полных цикла. Без шума амплитуда составляла 5 см. По измерениям с шумом получили 5,13 см. Связь волны с конкретным судном в настоящем опыте потребует независимой проверки времени его прохода и прихода волн к причалу.
+
+## Для самостоятельной проверки
+
+1. У второй волны замените синус косинусом той же амплитуды. Предскажите положение первого гребня суммы двух волн. Проверьте его по графику и сравните амплитудные спектры.
+2. Запишите волну с частотой $0{,}3125$ Гц на протяжении 80 с. Сколько периодов теперь укладывается в запись? Проверьте, как изменилась максимальная амплитуда до и после применения окна Ханна.
+3. Оставьте для расчёта скорости четыре, пять, затем шесть самых высоких пиков. Сравните ошибки высоты и скорости с моделью. Какой частоты оказался шестой пик и насколько сильно он повлиял на скорость?
+
+## Дополнительные материалы
+
+- [3Blue1Brown. But what is the Fourier Transform?](https://www.3blue1brown.com/lessons/fourier-transforms) Вращение и среднее положение вектора.
+- [Veritasium. The Most Important Algorithm Of All Time](https://www.youtube.com/watch?v=nmgFG7PUHfo) Разбиение преобразования на меньшие задачи.
+- [NumPy. Discrete Fourier Transform](https://numpy.org/doc/stable/reference/routines.fft.html) Соглашения о знаках, нормировке и порядке частот.
+- [SciPy. Fourier Transforms](https://docs.scipy.org/doc/scipy/tutorial/fft.html) Примеры работы с дискретными спектрами.
+- [S. W. Smith. How the FFT Works](https://www.dspguide.com/ch12/2.htm) Схема соединений в быстром преобразовании.
+- L. N. Trefethen. *Spectral Methods in MATLAB*. SIAM, 2000. Главы о спектральном дифференцировании на периодической сетке.
+

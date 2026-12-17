@@ -1,0 +1,698 @@
+---
+title: "Хаос и синхронизация — код к лекции 5"
+jupyter: python3
+---
+
+```{python}
+#| label: setup
+import re, html, timeit, time
+import numpy as np
+import matplotlib.pyplot as plt
+from matplotlib.collections import LineCollection
+from scipy.integrate import solve_ivp
+from numba import njit
+from IPython.display import HTML, display
+
+try:
+    plt.style.use(['science'])        # pip install SciencePlots
+except Exception:
+    pass
+plt.rcParams.update({
+    'text.usetex': True,
+    'text.latex.preamble': r'\usepackage[T2A]{fontenc}\usepackage[utf8]{inputenc}',
+    'font.family': 'serif',
+    'font.size': 32,
+    'legend.fontsize': 20,
+    'savefig.dpi': 500,
+    'axes.linewidth': 1.4,
+})
+# Если в LaTeX нет кириллицы (cm-super / T2A) — откатываемся на встроенный mathtext
+try:
+    _fig = plt.figure(); _fig.text(0.5, 0.5, r'проверка $x^2$'); _fig.canvas.draw()
+except Exception:
+    plt.rcParams.update({'text.usetex': False, 'mathtext.fontset': 'cm',
+                         'font.serif': ['DejaVu Serif']})
+finally:
+    plt.close('all')
+
+
+def _cell_html(c):
+    """Текст ячейки → HTML; формулы $...$ → <span class="math inline">, их отрисует MathJax."""
+    parts = re.split(r'\$([^$]+)\$', str(c))
+    return ''.join(f'<span class="math inline">\\({html.escape(p)}\\)</span>' if i % 2
+                   else html.escape(p) for i, p in enumerate(parts))
+
+def md_table(header, rows):
+    """Вывести таблицу как HTML (Markdown(...) через embed не встраивается)."""
+    th = ''.join(f'<th>{_cell_html(h)}</th>' for h in header)
+    trs = ''.join('<tr>' + ''.join(f'<td>{_cell_html(c)}</td>' for c in r) + '</tr>' for r in rows)
+    display(HTML(f'<table><thead><tr>{th}</tr></thead><tbody>{trs}</tbody></table>'))
+
+
+def time_us(fun, repeat=5):
+    """Время одного вызова fun() в микросекундах (лучшее из repeat серий)."""
+    t = timeit.Timer(fun)
+    number, _ = t.autorange()
+    return 1e6 * min(t.repeat(repeat, number)) / number
+
+
+g = 9.81
+rng = np.random.default_rng(42)
+print(f"g = {g}")
+```
+
+```{python}
+#| label: dp-model
+# Двойной маятник (m1=m2=1, L1=L2=1). Состояние y = [th1, w1, th2, w2].
+# Правая часть для solve_ivp — система 4 уравнений первого порядка.
+def dp_rhs(t, y):
+    th1, w1, th2, w2 = y
+    d = th2 - th1
+    sd, cd = np.sin(d), np.cos(d)
+    den = 1.0 + sd*sd                      # = m1 + m2 sin^2 при m1=m2=1
+    a1 = (w1*w1*sd*cd + g*np.sin(th2)*cd + w2*w2*sd - 2*g*np.sin(th1)) / den
+    a2 = (-w2*w2*sd*cd + 2*(g*np.sin(th1)*cd - w1*w1*sd - g*np.sin(th2))) / den
+    return [w1, a1, w2, a2]
+
+def dp_energy(y):
+    """Полная энергия — наш ЭТАЛОН доверия (должна сохраняться)."""
+    th1, w1, th2, w2 = y
+    T = 0.5*w1**2 + 0.5*(w1**2 + w2**2 + 2*w1*w2*np.cos(th1-th2))
+    V = -2*g*np.cos(th1) - g*np.cos(th2)
+    return T + V
+
+y0 = [2.0, 0.0, 2.0, 0.0]                  # большие углы -> хаотический режим
+E0 = dp_energy(y0)
+print(f"начальная энергия E0 = {E0:.6f}")
+```
+
+```{python}
+#| label: fig-schema
+#| fig-cap: "Два угла отсчитываются от вертикали; второе звено крепится к концу первого."
+from matplotlib.patches import Arc
+L1 = L2 = 1.0
+th1, th2 = 0.6, 1.1
+x1, y1 = L1*np.sin(th1), -L1*np.cos(th1)
+x2, y2 = x1 + L2*np.sin(th2), y1 - L2*np.cos(th2)
+fig, ax = plt.subplots(figsize=(8, 5.4))
+ax.plot([-0.6, 0.6], [0, 0], 'k-', lw=3)                      # потолок
+for xx in np.linspace(-0.55, 0.55, 7):
+    ax.plot([xx, xx-0.08], [0, 0.12], 'k-', lw=1)
+ax.plot([0, 0], [0, -1.5], 'k:', lw=1.2, alpha=0.6)           # вертикали
+ax.plot([x1, x1], [y1, y1-1.1], 'k:', lw=1.2, alpha=0.6)
+ax.plot([0, x1], [0, y1], '-', color='C0', lw=3)              # звенья
+ax.plot([x1, x2], [y1, y2], '-', color='C3', lw=3)
+ax.plot(0, 0, 'ks', ms=8)
+ax.plot(x1, y1, 'o', color='C0', ms=16)
+ax.plot(x2, y2, 'o', color='C3', ms=16)
+ax.add_patch(Arc((0, 0), 0.8, 0.8, theta1=-90, theta2=-90+np.degrees(th1), color='C0', lw=2))
+ax.add_patch(Arc((x1, y1), 0.8, 0.8, theta1=-90, theta2=-90+np.degrees(th2), color='C3', lw=2))
+ax.text(0.28, -0.5, r'$\theta_1$', color='C0', fontsize=26)
+ax.text(x1+0.28, y1-0.52, r'$\theta_2$', color='C3', fontsize=26)
+ax.text(x1/2-0.52, y1/2-0.06, r'$L_1,m_1$', color='C0', fontsize=16)
+ax.text((x1+x2)/2+0.05, (y1+y2)/2, r'$L_2,m_2$', color='C3', fontsize=16)
+ax.text(0.03, -1.45, r'вертикаль', fontsize=13, alpha=0.6)
+ax.set_xlim(-1.4, 2.2); ax.set_ylim(-2.3, 0.35); ax.set_aspect('equal'); ax.axis('off')
+plt.tight_layout(); plt.show()
+```
+
+<!-- ============================ ФАЗОВАЯ ТРАЕКТОРИЯ ============================ -->
+
+```{python}
+#| label: fig-phase-traj
+#| fig-cap: "Фазовая траектория нижнего звена, цвет — время. Линия не замыкается: хаос."
+sol = solve_ivp(dp_rhs, [0, 40], y0, rtol=1e-10, atol=1e-12,
+                dense_output=True, method='DOP853')
+tt = np.linspace(0, 40, 6000)
+Y = sol.sol(tt)
+th2 = (Y[2] + np.pi) % (2*np.pi) - np.pi
+w2 = Y[3]
+pts = np.array([th2, w2]).T.reshape(-1, 1, 2)
+segs = np.concatenate([pts[:-1], pts[1:]], axis=1)
+good = np.abs(th2[1:] - th2[:-1]) < np.pi            # разрыв на склейке по 2pi
+fig, ax = plt.subplots(figsize=(8, 5))
+lc = LineCollection(segs[good], cmap='viridis', lw=0.8, alpha=0.85)
+lc.set_array(tt[:-1][good])
+ax.add_collection(lc)
+ax.set_xlim(-np.pi, np.pi); ax.set_ylim(w2.min()*1.05, w2.max()*1.05)
+ax.set_xlabel(r'$\theta_2$'); ax.set_ylabel(r'$\dot\theta_2$')
+cb = plt.colorbar(lc, ax=ax); cb.set_label(r'время $t$')
+plt.tight_layout(); plt.show()
+```
+
+<!-- ============================ ИДЕЙНЫЕ КАРТИНКИ МЕТОДОВ ============================ -->
+
+```{python}
+#| label: fig-adaptive-idea
+#| fig-cap: "Адаптивный шаг: густо там, где решение резко меняется, редко — где плавно."
+tt = np.linspace(0, 10, 500)
+yv = np.sin(tt)*np.exp(-0.05*tt) + 0.3*np.sin(3*tt)*np.exp(-0.3*tt)
+fig, ax = plt.subplots(figsize=(8, 5))
+ax.plot(tt, yv, 'C0-', lw=2, label='решение')
+for s in [0, 0.4, 0.8, 1.2, 1.7, 2.4, 3.4, 4.8, 6.6, 8.6, 10]:
+    yi = np.interp(s, tt, yv)
+    ax.plot(s, yi, 'o', color='C3', ms=8, zorder=5)
+    ax.axvline(s, color='0.85', lw=0.8, zorder=0)
+ax.annotate('мелкий шаг', xy=(0.8, np.interp(0.8, tt, yv)), xytext=(1.6, 0.95),
+            fontsize=16, color='C3', arrowprops=dict(arrowstyle='->', color='C3'))
+ax.annotate('крупный шаг', xy=(7.6, np.interp(7.6, tt, yv)), xytext=(5.4, -0.8),
+            fontsize=16, color='C3', arrowprops=dict(arrowstyle='->', color='C3'))
+ax.set_xlabel(r'$t$'); ax.set_ylabel(r'$y$'); ax.legend(loc='upper right', fontsize=16)
+plt.tight_layout(); plt.show()
+```
+
+```{python}
+#| label: fig-embedded-idea
+#| fig-cap: "Вложенная пара: две оценки разных порядков за одни вызовы $f$, их разность — ошибка."
+fig, ax = plt.subplots(figsize=(8, 5))
+tt = np.linspace(0, 1, 300)
+ax.plot(tt, np.exp(0.9*tt), 'C0-', lw=2, label=r'точное')
+y_lo, y_hi = 1.0 + 0.9*0.78, np.exp(0.9)
+ax.plot([0, 1], [1.0, y_lo], 'C3--', lw=2, label=r'оценка порядка $p$')
+ax.plot([0, 1], [1.0, y_hi], 'C2-', lw=2, label=r'оценка порядка $p{+}1$')
+ax.plot(1, y_lo, 'C3o', ms=9); ax.plot(1, y_hi, 'C2o', ms=9)
+ax.annotate('', xy=(1.0, y_hi), xytext=(1.0, y_lo),
+            arrowprops=dict(arrowstyle='<->', color='k', lw=1.5))
+ax.text(1.03, (y_lo+y_hi)/2, 'оценка\nошибки', fontsize=16)
+ax.set_xlim(0, 1.35); ax.set_xlabel(r'$t$'); ax.set_ylabel(r'$y$')
+ax.legend(loc='upper left', fontsize=15)
+plt.tight_layout(); plt.show()
+```
+
+<!-- ============================ ЭНЕРГИЯ КАК ЭТАЛОН ============================ -->
+
+```{python}
+#| label: energy-conservation
+# Эталон, который ещё работает: энергия. Хорошая схема её почти сохраняет.
+sol = solve_ivp(dp_rhs, [0, 40], y0, rtol=1e-10, atol=1e-12,
+                dense_output=True, method='DOP853')
+tt = np.linspace(0, 40, 500)
+yy = sol.sol(tt)
+E = np.array([dp_energy(yy[:, i]) for i in range(yy.shape[1])])
+print(f"DOP853, rtol=1e-10:  max|E(t)-E0| = {np.max(np.abs(E-E0)):.2e}")
+print(f"число вызовов правой части nfev = {sol.nfev}")
+```
+
+```{python}
+#| label: fig-energy-drift
+#| fig-cap: "Дрейф энергии при разных rtol: ослабляешь допуск — теряешь сохранение."
+fig, ax = plt.subplots(figsize=(8, 5))
+for rt, col in [(1e-4, 'C3'), (1e-6, 'C1'), (1e-8, 'C2'), (1e-10, 'C0')]:
+    s = solve_ivp(dp_rhs, [0, 40], y0, rtol=rt, atol=rt*1e-2,
+                  dense_output=True, method='RK45')
+    tg = np.linspace(0, 40, 500); yg = s.sol(tg)
+    Eg = np.array([dp_energy(yg[:, i]) for i in range(yg.shape[1])])
+    ax.semilogy(tg, np.abs(Eg - E0) + 1e-16, color=col, lw=1.6, label=rf'rtol$={rt:.0e}$')
+ax.set_xlabel(r'время $t$'); ax.set_ylabel(r'$|E(t)-E_0|$')
+ax.legend(loc='lower right', fontsize=16)
+plt.tight_layout(); plt.show()
+```
+
+```{python}
+#| label: rtol-table
+rows = []
+for rt in [1e-4, 1e-6, 1e-8, 1e-10]:
+    s = solve_ivp(dp_rhs, [0, 40], y0, rtol=rt, atol=rt*1e-2,
+                  dense_output=True, method='RK45')
+    tg = np.linspace(0, 40, 400); yg = s.sol(tg)
+    Eg = np.array([dp_energy(yg[:, i]) for i in range(yg.shape[1])])
+    rows.append([f"{rt:.0e}", f"{np.max(np.abs(Eg-E0)):.1e}", f"{s.nfev}"])
+md_table(["rtol", "max дрейф энергии", "вызовов $f$"], rows)
+```
+
+<!-- ============================ ПОКАЗАТЕЛЬ ЛЯПУНОВА ============================ -->
+
+```{python}
+#| label: lyapunov
+# Показатель Ляпунова: две близкие траектории, периодическая РЕНОРМАЛИЗАЦИЯ зазора.
+# Без ренормализации зазор насыщается на размере системы — оценка ломается (подвох ниже).
+def lyapunov(y0, T=60.0, d0=1e-9, dt=0.5, trace=False):
+    """Две траектории с зазором d0; каждые dt ренормализуем зазор обратно к d0.
+    S = sum log(d_k/d0); показатель lambda = S/T. trace -> вернуть зазор d(t) внутри шагов."""
+    yb = np.array(y0, float)
+    yp = yb.copy(); yp[0] += d0
+    t = 0.0; S = 0.0
+    ts, Ss = [], []
+    tr_t, tr_d = [0.0], [d0]
+    while t < T:
+        sb = solve_ivp(dp_rhs, [t, t+dt], yb, rtol=1e-9, atol=1e-11,
+                        method='DOP853', dense_output=trace)
+        sp = solve_ivp(dp_rhs, [t, t+dt], yp, rtol=1e-9, atol=1e-11,
+                        method='DOP853', dense_output=trace)
+        if trace:
+            for tau in np.linspace(t, t+dt, 20)[1:]:
+                tr_t.append(tau); tr_d.append(np.linalg.norm(sp.sol(tau) - sb.sol(tau)))
+        yb, yp = sb.y[:, -1], sp.y[:, -1]
+        dv = yp - yb
+        d = np.linalg.norm(dv)               # d_k — зазор в конце шага
+        S += np.log(d/d0); t += dt
+        ts.append(t); Ss.append(S)
+        yp = yb + dv*(d0/d)                   # вернуть зазор к d0, сохранив направление
+        if trace:
+            tr_t.append(t); tr_d.append(d0)
+    if trace:
+        return S/t, np.array(ts), np.array(Ss), np.array(tr_t), np.array(tr_d)
+    return S/t, np.array(ts), np.array(Ss)
+
+lam, ts, Ss, tr_t, tr_d = lyapunov(y0, T=60.0, trace=True)
+print(f"показатель Ляпунова lambda = {lam:.4f}")
+print(f"e-кратное время роста ошибки 1/lambda = {1/lam:.3f}")
+```
+
+```{python}
+#| label: fig-renorm
+#| fig-cap: "Зазор $d(t)$ растёт и каждый шаг сбрасывается к $d_0$ — это и есть ренормализация."
+fig, ax = plt.subplots(figsize=(8, 5))
+ax.semilogy(tr_t[tr_t <= 8], tr_d[tr_t <= 8], 'C0-', lw=1.6)
+ax.axhline(1e-9, color='0.6', ls=':', lw=1.2)
+ax.set_xlabel(r'время $t$'); ax.set_ylabel(r'зазор $d(t)=\|\Delta\mathbf{y}\|$')
+plt.tight_layout(); plt.show()
+```
+
+```{python}
+#| label: fig-lyapunov
+#| fig-cap: "Накопленный $\\log$ зазора растёт линейно: наклон — показатель Ляпунова."
+fig, ax = plt.subplots(figsize=(8, 5))
+ax.plot(ts, Ss, 'o', ms=4, color='C0', label=r'$\sum\log(d/d_0)$')
+ax.plot(ts, lam*ts, 'C3-', lw=2, label=rf'наклон $\lambda={lam:.2f}$')
+ax.set_xlabel(r'время $t$'); ax.set_ylabel(r'накопленный $\log$ зазор')
+ax.legend(loc='upper left', fontsize=18)
+plt.tight_layout(); plt.show()
+```
+
+```{python}
+#| label: fig-fan
+#| fig-cap: "Веер 40 траекторий, $\\delta_0=10^{-4}$. Вертикаль $t_{гор}=\\lambda^{-1}\\ln(\\pi/\\delta_0)$ ловит разлёт."
+base = np.array(y0)
+d0_fan = 1e-4
+T_fan = 12.0
+tt = np.linspace(0, T_fan, 500)
+fig, ax = plt.subplots(figsize=(8, 5))
+rng_fan = np.random.default_rng(7)
+for _ in range(40):
+    yp = base + d0_fan*rng_fan.standard_normal(4)
+    s = solve_ivp(dp_rhs, [0, T_fan], yp, dense_output=True,
+                  rtol=1e-9, atol=1e-11, method='DOP853')
+    th = (s.sol(tt)[0] + np.pi) % (2*np.pi) - np.pi
+    ax.plot(tt, th, lw=0.6, alpha=0.45, color='C0')
+sb = solve_ivp(dp_rhs, [0, T_fan], base, dense_output=True,
+               rtol=1e-10, atol=1e-12, method='DOP853')
+thb = (sb.sol(tt)[0] + np.pi) % (2*np.pi) - np.pi
+ax.plot(tt, thb, lw=2.0, color='C3', label='опорная')
+t_hor = (1/lam)*np.log(np.pi/d0_fan)         # время роста ошибки до размера системы ~pi
+ax.axvline(t_hor, color='k', ls='--', lw=1.6)
+ax.text(t_hor+0.15, -2.7, r'$t_{\mathrm{гор}}=\frac{1}{\lambda}\ln\frac{\pi}{\delta_0}$', fontsize=17)
+ax.set_xlabel(r'время $t$'); ax.set_ylabel(r'$\theta_1(t)$')
+ax.legend(loc='upper right', fontsize=16)
+plt.tight_layout(); plt.show()
+print(f"горизонт предсказуемости t_гор = {t_hor:.2f} (для delta0={d0_fan:.0e})")
+```
+
+<!-- ============================ СЕЧЕНИЕ ПУАНКАРЕ ============================ -->
+
+```{python}
+#| label: poincare-builder
+# Сечение Пуанкаре: фиксируем th1=0 (при w1>0) и собираем (th2, w2) в эти моменты.
+# КЛЮЧЕВОЕ: момент события берём интерполяцией (dense_output + корень события),
+# а не ближайшим шагом — иначе картинка размазывается (подвох ниже).
+def _cross(t, y): return y[0]
+_cross.direction = 1
+
+def poincare_section(E, ics_th2, T=500.0):
+    """Все НУ лежат на одной энергетической поверхности E (th1=0, w2=0, w1 из E)."""
+    data = []
+    for th2_0 in ics_th2:
+        V = -2*g - g*np.cos(th2_0)         # при th1=0, w2=0
+        kin = E - V
+        if kin <= 0:
+            continue
+        w1 = np.sqrt(kin)                  # T = w1^2 при th1=0,w2=0
+        s = solve_ivp(dp_rhs, [0, T], [0.0, w1, th2_0, 0.0], events=_cross,
+                      rtol=1e-10, atol=1e-12, method='DOP853',
+                      dense_output=True, max_step=0.5)
+        th2e, w2e = [], []
+        for te in s.t_events[0]:
+            ye = s.sol(te)
+            th2e.append((ye[2] + np.pi) % (2*np.pi) - np.pi)
+            w2e.append(ye[3])
+        data.append((np.array(th2e), np.array(w2e)))
+    return data
+```
+
+```{python}
+#| label: fig-poincare
+#| fig-cap: "Сечение Пуанкаре при $E=-14$: регулярный остров (замкнутая кривая) в море хаоса."
+fig, ax = plt.subplots(figsize=(8, 5.3))
+ics = np.linspace(-2.6, 2.6, 16)
+cmap = plt.cm.turbo
+for ii, (th2e, w2e) in enumerate(poincare_section(-14.0, ics, T=400.0)):
+    if len(th2e):
+        ax.plot(th2e, w2e, '.', ms=1.8, color=cmap(ii/len(ics)))
+ax.set_xlim(-np.pi, np.pi)
+ax.set_xlabel(r'$\theta_2$'); ax.set_ylabel(r'$\dot\theta_2$')
+plt.tight_layout(); plt.show()
+```
+
+```{python}
+#| label: fig-poincare-energies
+#| fig-cap: "Рост энергии размывает острова: регулярно $\\to$ смешанно $\\to$ хаос."
+fig, axes = plt.subplots(1, 3, figsize=(13, 4.2), sharex=True, sharey=False)
+for ax, (E, ttl) in zip(axes, [(-20.0, r'$E=-20$'), (-14.0, r'$E=-14$'), (-8.0, r'$E=-8$')]):
+    ics = np.linspace(-2.6, 2.6, 12)
+    for ii, (th2e, w2e) in enumerate(poincare_section(E, ics, T=250.0)):
+        if len(th2e):
+            ax.plot(th2e, w2e, '.', ms=1.2, color=plt.cm.turbo(ii/len(ics)))
+    ax.set_xlim(-np.pi, np.pi); ax.set_title(ttl, fontsize=22)
+    ax.set_xlabel(r'$\theta_2$', fontsize=20)
+    ax.tick_params(labelsize=14)
+    ax.set_xticks([-np.pi, 0, np.pi]); ax.set_xticklabels([r'$-\pi$', r'$0$', r'$\pi$'])
+axes[0].set_ylabel(r'$\dot\theta_2$', fontsize=20)
+plt.tight_layout(); plt.show()
+```
+
+<!-- ============================ ANSAMBLI NA NUMBA ============================ -->
+
+```{python}
+#| label: numba-kernel
+# Один шаг хаоса важен только в массе: считаем МНОГО траекторий. Numba даёт скорость.
+# ПОДВОХ, который мы поймали: внутри njit-цикла НЕЛЬЗЯ аллоцировать np.array на шаг —
+# компиляция вложенных njit с массивами деградирует. Держим RK4 на СКАЛЯРАХ.
+@njit(fastmath=True)
+def flip_time(th1_0, th2_0, w1_0, w2_0, dt, nsteps):
+    """Время до первого 'переворота' нижнего звена (|th2|>pi). RK4 на скалярах."""
+    th1, w1, th2, w2 = th1_0, w1_0, th2_0, w2_0
+    for k in range(nsteps):
+        d = th2-th1; sd = np.sin(d); cd = np.cos(d); den = 1.0+sd*sd
+        a1 = (w1*w1*sd*cd + 9.81*np.sin(th2)*cd + w2*w2*sd - 2*9.81*np.sin(th1))/den
+        a2 = (-w2*w2*sd*cd + 2*(9.81*np.sin(th1)*cd - w1*w1*sd - 9.81*np.sin(th2)))/den
+        k1a, k1b, k1c, k1d = w1, a1, w2, a2
+        t1=th1+0.5*dt*k1a; o1=w1+0.5*dt*k1b; t2=th2+0.5*dt*k1c; o2=w2+0.5*dt*k1d
+        d=t2-t1; sd=np.sin(d); cd=np.cos(d); den=1.0+sd*sd
+        a1=(o1*o1*sd*cd+9.81*np.sin(t2)*cd+o2*o2*sd-2*9.81*np.sin(t1))/den
+        a2=(-o2*o2*sd*cd+2*(9.81*np.sin(t1)*cd-o1*o1*sd-9.81*np.sin(t2)))/den
+        k2a, k2b, k2c, k2d = o1, a1, o2, a2
+        t1=th1+0.5*dt*k2a; o1=w1+0.5*dt*k2b; t2=th2+0.5*dt*k2c; o2=w2+0.5*dt*k2d
+        d=t2-t1; sd=np.sin(d); cd=np.cos(d); den=1.0+sd*sd
+        a1=(o1*o1*sd*cd+9.81*np.sin(t2)*cd+o2*o2*sd-2*9.81*np.sin(t1))/den
+        a2=(-o2*o2*sd*cd+2*(9.81*np.sin(t1)*cd-o1*o1*sd-9.81*np.sin(t2)))/den
+        k3a, k3b, k3c, k3d = o1, a1, o2, a2
+        t1=th1+dt*k3a; o1=w1+dt*k3b; t2=th2+dt*k3c; o2=w2+dt*k3d
+        d=t2-t1; sd=np.sin(d); cd=np.cos(d); den=1.0+sd*sd
+        a1=(o1*o1*sd*cd+9.81*np.sin(t2)*cd+o2*o2*sd-2*9.81*np.sin(t1))/den
+        a2=(-o2*o2*sd*cd+2*(9.81*np.sin(t1)*cd-o1*o1*sd-9.81*np.sin(t2)))/den
+        k4a, k4b, k4c, k4d = o1, a1, o2, a2
+        th1 += dt/6.0*(k1a+2*k2a+2*k3a+k4a)
+        w1  += dt/6.0*(k1b+2*k2b+2*k3b+k4b)
+        th2 += dt/6.0*(k1c+2*k2c+2*k3c+k4c)
+        w2  += dt/6.0*(k1d+2*k2d+2*k3d+k4d)
+        if abs(th2) > np.pi:
+            return (k+1)*dt
+    return nsteps*dt
+
+@njit(fastmath=True)
+def flip_batch(TH1, TH2, dt, nsteps):
+    M = TH1.shape[0]
+    out = np.empty(M)
+    for j in range(M):
+        out[j] = flip_time(TH1[j], TH2[j], 0.0, 0.0, dt, nsteps)
+    return out
+
+@njit(fastmath=True)
+def flip_grid(th1g, th2g, dt, nsteps):
+    n1 = th1g.shape[0]; n2 = th2g.shape[0]
+    out = np.empty((n2, n1))
+    for i in range(n1):
+        for j in range(n2):
+            out[j, i] = flip_time(th1g[i], th2g[j], 0.0, 0.0, dt, nsteps)
+    return out
+
+_ = flip_batch(np.zeros(4), np.zeros(4), 0.01, 10)   # прогрев JIT
+print("Numba-ядро скомпилировано")
+```
+
+```{python}
+#| label: timing-ensemble
+# Честный замер: Numba vs чистый numpy (векторизованный по ансамблю) vs solve_ivp в цикле.
+def flip_batch_numpy(TH1, TH2, dt, nsteps):
+    M = TH1.shape[0]
+    th1 = TH1.copy(); w1 = np.zeros(M); th2 = TH2.copy(); w2 = np.zeros(M)
+    out = np.full(M, nsteps*dt); done = np.zeros(M, bool)
+    def acc(t1, o1, t2, o2):
+        d = t2-t1; sd = np.sin(d); cd = np.cos(d); den = 1+sd*sd
+        a1 = (o1*o1*sd*cd+9.81*np.sin(t2)*cd+o2*o2*sd-2*9.81*np.sin(t1))/den
+        a2 = (-o2*o2*sd*cd+2*(9.81*np.sin(t1)*cd-o1*o1*sd-9.81*np.sin(t2)))/den
+        return o1, a1, o2, a2
+    for k in range(nsteps):
+        k1 = acc(th1, w1, th2, w2)
+        k2 = acc(th1+0.5*dt*k1[0], w1+0.5*dt*k1[1], th2+0.5*dt*k1[2], w2+0.5*dt*k1[3])
+        k3 = acc(th1+0.5*dt*k2[0], w1+0.5*dt*k2[1], th2+0.5*dt*k2[2], w2+0.5*dt*k2[3])
+        k4 = acc(th1+dt*k3[0], w1+dt*k3[1], th2+dt*k3[2], w2+dt*k3[3])
+        th1 = th1+dt/6*(k1[0]+2*k2[0]+2*k3[0]+k4[0])
+        w1  = w1 +dt/6*(k1[1]+2*k2[1]+2*k3[1]+k4[1])
+        th2 = th2+dt/6*(k1[2]+2*k2[2]+2*k3[2]+k4[2])
+        w2  = w2 +dt/6*(k1[3]+2*k2[3]+2*k3[3]+k4[3])
+        newf = (np.abs(th2) > np.pi) & (~done)
+        out[newf] = (k+1)*dt; done |= newf
+        if done.all(): break
+    return out
+
+rng_e = np.random.default_rng(0)
+M = 20000
+TH1 = rng_e.uniform(-3, 3, M); TH2 = rng_e.uniform(-3, 3, M)
+dt, nst = 0.005, 8000
+
+t0 = time.perf_counter(); ft = flip_batch(TH1, TH2, dt, nst); t_nb = time.perf_counter()-t0
+Ms = 2000
+t0 = time.perf_counter(); _ = flip_batch_numpy(TH1[:Ms], TH2[:Ms], dt, nst); t_np = (time.perf_counter()-t0)*M/Ms
+Mi = 100
+t0 = time.perf_counter()
+for j in range(Mi):
+    solve_ivp(dp_rhs, [0, nst*dt], [TH1[j], 0, TH2[j], 0], rtol=1e-6, atol=1e-8, method='RK45')
+t_sv = (time.perf_counter()-t0)*M/Mi
+
+md_table(["способ", f"время на {M} траекторий", "относительно Numba"],
+         [["Numba (скаляры)",      f"{t_nb:.2f} с",  "1×"],
+          ["numpy (векторно)",     f"{t_np:.1f} с",  f"{t_np/t_nb:.0f}×"],
+          ["solve_ivp в цикле",    f"{t_sv:.0f} с",  f"{t_sv/t_nb:.0f}×"]])
+print(f"Numba: {t_nb:.2f} с на {M} траекторий; не-перевернулись {100*(ft>=nst*dt-1e-9).mean():.0f}%")
+```
+
+```{python}
+#| label: fig-numba-speedup
+#| fig-cap: "Одна и та же схема RK4: компиляция в машинный код даёт выигрыш в сотни раз."
+fig, ax = plt.subplots(figsize=(8.5, 5))
+names = ['Numba', 'numpy', 'solve_ivp']
+vals = [t_nb, t_np, t_sv]
+ax.bar(names, vals, color=['C2', 'C0', 'C3'], alpha=0.85, width=0.6)
+ax.set_yscale('log')
+ax.set_ylabel(rf'время на {M} траекторий, с')
+ax.tick_params(axis='x', labelsize=22)
+top = max(vals)
+for i, v in enumerate(vals):
+    ax.text(i, v*1.4, f'{v:.2g} с', ha='center', fontsize=17)
+ax.set_ylim(top=top*4)
+plt.tight_layout(); plt.show()
+```
+
+```{python}
+#| label: fig-flip-hist
+#| fig-cap: "Распределение времени до переворота по ансамблю: это и есть воспроизводимый результат."
+fig, ax = plt.subplots(figsize=(8, 5))
+finite = ft[ft < nst*dt - 1e-9]
+ax.hist(finite, bins=50, color='C0', alpha=0.85)
+ax.set_xlabel(r'время до переворота'); ax.set_ylabel(r'число траекторий')
+frac_survive = (ft >= nst*dt - 1e-9).mean()
+ax.set_title(rf'не перевернулись за $T$: {100*frac_survive:.0f}\%', fontsize=20)
+plt.tight_layout(); plt.show()
+```
+
+```{python}
+#| label: fig-basin
+#| fig-cap: "Бассейн: время до переворота по сетке НУ. Фрактальная граница — отпечаток хаоса."
+ng = 260
+th1g = np.linspace(-np.pi, np.pi, ng)
+th2g = np.linspace(-np.pi, np.pi, ng)
+B = flip_grid(th1g, th2g, 0.006, 9000)      # Tmax = 54
+fig, ax = plt.subplots(figsize=(8, 5.4))
+im = ax.imshow(B, origin='lower', extent=[-np.pi, np.pi, -np.pi, np.pi],
+               cmap='magma', aspect='equal')
+ax.set_xlabel(r'$\theta_1(0)$'); ax.set_ylabel(r'$\theta_2(0)$')
+cb = plt.colorbar(im, ax=ax); cb.set_label(r'время до переворота')
+plt.tight_layout(); plt.show()
+print(f"бассейн {ng}x{ng}: доля 'не перевернулись' = {(B>=54-1e-6).mean():.2f}")
+```
+
+<!-- ============================ KURAMOTO ============================ -->
+
+```{python}
+#| label: kuramoto-kernel
+# Осцилляторы Курамото: N фаз со случайными частотами + глобальная связь K.
+# Параметр порядка r e^{i psi} = (1/N) sum e^{i theta_j} — мера синхронности (r: 0..1).
+@njit(fastmath=True)
+def kuramoto_r(omega, K, dt, nsteps, ntrans, seed):
+    np.random.seed(seed)
+    N = omega.shape[0]
+    theta = np.random.random(N)*2*np.pi
+    racc = 0.0; cnt = 0
+    for k in range(nsteps):
+        c = 0.0; s = 0.0
+        for j in range(N):
+            c += np.cos(theta[j]); s += np.sin(theta[j])
+        c /= N; s /= N
+        r = np.sqrt(c*c + s*s); psi = np.arctan2(s, c)
+        for j in range(N):
+            theta[j] += dt*(omega[j] + K*r*np.sin(psi - theta[j]))   # среднеполевая форма
+        if k >= ntrans:
+            racc += r; cnt += 1
+    return racc/cnt
+
+# гауссово g(omega), g(0)=1/sqrt(2pi) -> среднеполевой порог Kc = 2/(pi g(0))
+np.random.seed(1)
+N = 800
+omega = np.random.standard_normal(N)
+Kc = 2.0/(np.pi*(1/np.sqrt(2*np.pi)))
+_ = kuramoto_r(omega[:10], 1.0, 0.05, 10, 5, 0)   # прогрев
+print(f"N={N},  среднеполевой порог Kc = {Kc:.3f}")
+```
+
+```{python}
+#| label: fig-kuramoto-transition
+#| fig-cap: "Параметр порядка $r(K)$: слабая связь — рой врозь ($r\\approx0$), сильная — в такт."
+Ks = np.linspace(0.2, 4.0, 30)
+rs = np.array([kuramoto_r(omega, K, 0.05, 3000, 1500, 7) for K in Ks])
+fig, ax = plt.subplots(figsize=(8, 5))
+ax.plot(Ks, rs, 'o-', color='C0', ms=6, lw=1.4)
+ax.axhline(1/np.sqrt(N), color='0.6', ls=':', lw=1.4, label=r'уровень шума $1/\sqrt{N}$')
+ax.annotate('порог синхронизации', xy=(1.8, 0.45), xytext=(2.2, 0.2),
+            fontsize=15, arrowprops=dict(arrowstyle='->'))
+ax.set_xlabel(r'сила связи $K$'); ax.set_ylabel(r'параметр порядка $r$')
+ax.legend(loc='upper left', fontsize=16)
+plt.tight_layout(); plt.show()
+print(f"r(K=0.2)={rs[0]:.3f},  r(K=4.0)={rs[-1]:.3f}")
+```
+
+```{python}
+#| label: fig-kuramoto-snapshot
+#| fig-cap: "Фазы на окружности: ниже $K_c$ рой размазан, выше — собирается в сгусток."
+fig, axes = plt.subplots(1, 2, figsize=(8.5, 4.2), subplot_kw={'projection': 'polar'})
+for ax, K, ttl in zip(axes, [0.5, 3.0], [r'$K<K_c$: рассинхрон', r'$K>K_c$: синхрон']):
+    np.random.seed(3)
+    th = np.random.random(N)*2*np.pi
+    for k in range(4000):
+        c = np.mean(np.cos(th)); s = np.mean(np.sin(th))
+        r = np.hypot(c, s); psi = np.arctan2(s, c)
+        th += 0.05*(omega + K*r*np.sin(psi - th))
+    c = np.mean(np.cos(th)); s = np.mean(np.sin(th)); r = np.hypot(c, s); psi = np.arctan2(s, c)
+    ax.plot(th, np.ones(N), 'o', ms=2.5, color='C0', alpha=0.5)
+    ax.annotate('', xy=(psi, r), xytext=(0, 0),
+                arrowprops=dict(arrowstyle='->', color='C3', lw=2.5))
+    ax.set_title(ttl + rf'  ($r={r:.2f}$)', fontsize=15, pad=14)
+    ax.set_yticks([]); ax.set_xticks([])
+plt.tight_layout(); plt.show()
+```
+
+```{python}
+#| label: fig-kuramoto-map
+#| fig-cap: "Карта $r$ в плоскости $(K,\\sigma)$: шире разброс частот — сильнее нужна связь."
+Kgrid = np.linspace(0.2, 4.0, 22)
+sgrid = np.linspace(0.3, 2.2, 18)
+Rmap = np.zeros((len(sgrid), len(Kgrid)))
+base = np.random.standard_normal(400)
+for a, sig in enumerate(sgrid):
+    om = sig*base                           # sigma масштабирует разброс частот
+    for b, K in enumerate(Kgrid):
+        Rmap[a, b] = kuramoto_r(om, K, 0.05, 1500, 800, 11)
+fig, ax = plt.subplots(figsize=(8, 5))
+im = ax.pcolormesh(Kgrid, sgrid, Rmap, cmap='viridis', shading='auto', vmin=0, vmax=1)
+ax.set_xlim(Kgrid.min(), Kgrid.max())
+ax.set_xlabel(r'сила связи $K$'); ax.set_ylabel(r'разброс частот $\sigma$')
+cb = plt.colorbar(im, ax=ax); cb.set_label(r'$r$')
+plt.tight_layout(); plt.show()
+```
+
+<!-- ============================ ПОДВОХИ ============================ -->
+
+```{python}
+#| label: pitfall-fixed-step
+# Подвох: фиксированный RK4 рисует 'красивую' траекторию, но после горизонта это фикция.
+def rk4_fixed(f, y0, t0, t1, h):
+    n = int((t1-t0)/h); y = np.array(y0, float); ys = [y.copy()]; ts = [t0]
+    for i in range(n):
+        k1 = np.array(f(0, y)); k2 = np.array(f(0, y+0.5*h*k1))
+        k3 = np.array(f(0, y+0.5*h*k2)); k4 = np.array(f(0, y+h*k3))
+        y = y + h/6*(k1+2*k2+2*k3+k4); ys.append(y.copy()); ts.append(t0+(i+1)*h)
+    return np.array(ts), np.array(ys)
+
+tref = np.linspace(0, 12, 1200)
+ref = solve_ivp(dp_rhs, [0, 12], y0, rtol=1e-12, atol=1e-14,
+                dense_output=True, method='DOP853').sol(tref)[0]
+t_c, y_c = rk4_fixed(dp_rhs, y0, 0, 12, 0.01)
+th1_c = np.interp(tref, t_c, y_c[:, 0])
+dev = np.abs(((th1_c - ref + np.pi) % (2*np.pi)) - np.pi)
+t_div = tref[np.argmax(dev > 0.1)] if np.any(dev > 0.1) else np.nan
+# локальная ошибка RK4 за шаг ~ h^5 ~ 1e-7 — это и есть эффективный зазор delta0
+delta_eff = 1e-7
+t_hor_fs = (1/lam)*np.log(np.pi/delta_eff)
+print(f"фиксированный RK4 (h=0.01) расходится с эталоном на >0.1 рад при t ~ {t_div:.1f}")
+print(f"предсказание (1/lambda)*ln(pi/delta_RK4) ~ {t_hor_fs:.1f}: горизонт Ляпунова его объясняет")
+```
+
+```{python}
+#| label: pitfall-no-renorm
+# Подвох: оценка Ляпунова БЕЗ ренормализации. Зазор насыщается на размере системы,
+# log(d/d0)/t -> 0: метод 'покажет', что хаоса нет.
+yb = np.array(y0, float); yp = yb.copy(); yp[0] += 1e-9
+tg = np.linspace(0, 30, 300)
+sb = solve_ivp(dp_rhs, [0, 30], yb, dense_output=True, rtol=1e-10, atol=1e-12, method='DOP853')
+sp = solve_ivp(dp_rhs, [0, 30], yp, dense_output=True, rtol=1e-10, atol=1e-12, method='DOP853')
+dnaive = np.linalg.norm(sp.sol(tg) - sb.sol(tg), axis=0)
+lam_naive = np.log(dnaive[-1]/1e-9)/tg[-1]
+print(f"наивная оценка на t=30: lambda_apparent = {lam_naive:.3f} (занижена!)")
+print(f"честная с ренормализацией: lambda = {lam:.3f}")
+print("причина: зазор упёрся в размер системы (sin, cos ограничены) и перестал расти")
+```
+
+```{python}
+#| label: pitfall-kuramoto-finiteN
+# Подвох: при малом N параметр r шумит вокруг ~1/sqrt(N) даже БЕЗ синхронизации.
+# Можно принять конечно-размерный шум за порядок.
+md_rows = []
+for Nt in [50, 200, 1000, 5000]:
+    om = np.random.standard_normal(Nt)
+    r_sub = kuramoto_r(om, 0.3, 0.05, 2000, 1000, 5)    # слабая связь: синхрона нет
+    md_rows.append([f"{Nt}", f"{r_sub:.3f}", f"{1/np.sqrt(Nt):.3f}"])
+md_table(["$N$", "$r$ при слабой связи", r"$1/\sqrt{N}$"], md_rows)
+print("вывод: несинхронное r падает как 1/sqrt(N) — конечный N даёт ложный 'порядок'")
+```
+
+<!-- ============================ ИТОГИ ============================ -->
+
+```{python}
+#| label: summary-table
+md_table(["инструмент", "что считает", "что это даёт"],
+         [["адаптивный RK (solve_ivp)", "траектория с контролем ошибки", "шаг под динамику, оценка ошибки"],
+          ["сохранение энергии",        "дрейф инварианта",               "мера доверия к интегрированию"],
+          ["показатель Ляпунова",       "скорость разбегания",            "горизонт предсказуемости $1/\\lambda$"],
+          ["сечение Пуанкаре",          "геометрия фазового пространства","острова против моря"],
+          ["ансамбль (Numba)",          "статистика по многим НУ",        "воспроизводимое распределение"],
+          ["параметр порядка $r$",      "когерентность роя",              "порог синхронизации по $K$"]])
+```
+
+```{python}
+#| label: final-consistency-check
+# Сводная проверка: то, что ДОЛЖНО воспроизводиться в хаосе — воспроизводится.
+checks = []
+# 1. энергия сохраняется при хорошем rtol
+s = solve_ivp(dp_rhs, [0, 40], y0, rtol=1e-10, atol=1e-12, dense_output=True, method='DOP853')
+yy = s.sol(np.linspace(0, 40, 400))
+e1 = np.max(np.abs([dp_energy(yy[:, i]) for i in range(yy.shape[1])] - E0))
+checks.append(["сохранение энергии", f"{e1:.1e}", "< 1e-6"])
+# 2. положительный показатель Ляпунова (хаос есть)
+checks.append(["показатель Ляпунова", f"{lam:.2f}", "> 0"])
+# 3. переход Курамото: слабая связь -> нет синхрона, сильная -> есть
+rlo = kuramoto_r(omega, 0.5, 0.05, 2500, 1200, 7)
+rhi = kuramoto_r(omega, 3.0, 0.05, 2500, 1200, 7)
+checks.append(["Курамото r: слабая/сильная связь", f"{rlo:.2f} / {rhi:.2f}", "мал / ~1"])
+md_table(["проверка", "значение", "ожидание"], checks)
+print("хаос: траектория не воспроизводима, но энергия, lambda и статистика — да")
+```

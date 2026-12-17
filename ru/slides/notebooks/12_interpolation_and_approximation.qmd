@@ -1,0 +1,1443 @@
+---
+title: "Интерполяция и аппроксимация — код к лекции 12"
+lang: ru
+jupyter: python3
+format:
+  html:
+    code-overflow: wrap
+    include-in-header:
+      text: |
+        <style>
+        main .cell-output img { max-width: 100%; height: auto; }
+        main .cell-output pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+        main figcaption.quarto-uncaptioned { display: none; }
+        </style>
+---
+
+Восстановим полное сечение рассеяния электрона на сферической яме.
+В исходной таблице всего 11 значений. На графиках сечения синий пунктир
+показывает точный расчёт для сравнения. В алгоритмы передаём только
+те точки, которые разрешены в данном опыте.
+
+Выполняйте ячейки сверху вниз. Нужны NumPy, SciPy, Matplotlib и IPython.
+Энергии измеряем в единицах $\hbar^2/(2ma^2)$, сечения в единицах $\pi a^2$.
+Величина $a$ обозначает радиус ямы, $m$ — массу электрона.
+
+```{python}
+#| label: setup
+import html
+import re
+import numpy as np
+import matplotlib.pyplot as plt
+from matplotlib.patches import Circle, FancyArrowPatch
+from matplotlib.ticker import FuncFormatter
+from numpy.polynomial.chebyshev import chebvander, chebval
+from scipy.special import spherical_jn, spherical_yn
+from scipy.interpolate import BarycentricInterpolator, CubicSpline, PPoly
+from scipy.optimize import brentq, minimize_scalar, curve_fit
+from scipy.linalg import solve_banded
+from IPython.display import HTML, display
+
+plt.rcParams.update({
+    'text.usetex': False, 'mathtext.fontset': 'cm',
+    'font.family': 'serif', 'font.serif': ['DejaVu Serif'],
+    'font.size': 20, 'axes.labelsize': 25, 'legend.fontsize': 17,
+    'xtick.labelsize': 18, 'ytick.labelsize': 18,
+    'axes.linewidth': 1.15, 'lines.linewidth': 3,
+    'xtick.direction': 'in', 'ytick.direction': 'in',
+    'xtick.major.size': 6, 'ytick.major.size': 6,
+    'axes.unicode_minus': True, 'figure.dpi': 135, 'savefig.dpi': 180,
+    'legend.frameon': False, 'legend.handlelength': 1.6,
+    'legend.borderaxespad': .35, 'legend.labelspacing': .28,
+    'legend.handletextpad': .55, 'axes.spines.top': False,
+    'axes.spines.right': False, 'axes.titlepad': 10,
+})
+blue, red, green = '#1665a7', '#bd392b', '#007d67'
+violet, grey, ink, amber = '#7043a0', '#65717f', '#192532', '#ae5907'
+dash = (0, (3.4, 2.1))
+```
+
+Оформление графиков и таблиц вынесем в отдельную ячейку. Цвета
+сохраняем на протяжении всех опытов. Чёрные точки обозначают исходные
+данные, красная линия — интерполяционный полином на равномерной сетке,
+фиолетовая — сплайн, зелёная — полином в узлах Чебышёва.
+
+```{python}
+#| label: presentation-tools
+def num(x, n=4):
+    return f'{x:.{n}f}'.replace('-', '−').replace('.', ',')
+
+def table(headers, rows):
+    def cell(value):
+        parts = re.split(r'\$([^$]+)\$', str(value))
+        return ''.join(f'<span class="math inline">\\({html.escape(p)}\\)</span>'
+                       if i % 2 else html.escape(p) for i, p in enumerate(parts))
+    head = ''.join(f'<th>{cell(h)}</th>' for h in headers)
+    body = ''.join('<tr>' + ''.join(f'<td>{cell(c)}</td>' for c in row)
+                   + '</tr>' for row in rows)
+    display(HTML(f'<table><thead><tr>{head}</tr></thead><tbody>{body}</tbody></table>'))
+
+def decimal(x, pos):
+    return f'{x:.5g}'.replace('-', '−').replace('.', ',')
+
+def axes_style(ax, xlabel='$E$', ylabel='$S(E)$'):
+    ax.set(xlabel=xlabel, ylabel=ylabel)
+    ax.xaxis.set_major_formatter(FuncFormatter(decimal))
+    ax.yaxis.set_major_formatter(FuncFormatter(decimal))
+    ax.yaxis.grid(alpha=.14, color=grey, lw=1.1)
+    ax.set_axisbelow(True)
+
+def panel(xlabel='$E$', ylabel='$S(E)$', size=(8.4, 5.3)):
+    fig, ax = plt.subplots(figsize=size)
+    axes_style(ax, xlabel, ylabel)
+    return fig, ax
+
+def dots(ax, x, y, color=ink, size=9, **kw):
+    ax.plot(x, y, 'o', ms=size, color=color, mec='white', mew=.9,
+            zorder=6, **kw)
+
+def arrow(ax, a, b, color=ink, style='-|>', scale=17):
+    ax.add_patch(FancyArrowPatch(a, b, arrowstyle=style, mutation_scale=scale,
+                                color=color, lw=2.2, shrinkA=0, shrinkB=0, zorder=5))
+
+def zero(ax):
+    ax.axhline(0, color=grey, lw=1.2, zorder=1)
+
+def limits(ax, ylim=(-1, 34), yticks=(0, 10, 20, 30)):
+    ax.set(xlim=(.387, .913), ylim=ylim, xticks=[.4, .5, .6, .7, .8, .9],
+           yticks=yticks)
+```
+
+## От потенциала к одиннадцати значениям сечения
+
+При $r<1$ потенциал $V=-19$, снаружи $V=0$. Как в лекции 10, решаем
+радиальное уравнение для каждой парциальной волны
+$$
+-u_\ell''+\left[V(r)+\frac{\ell(\ell+1)}{r^2}\right]u_\ell=E u_\ell,
+\qquad u_\ell(0)=0.
+$$
+Здесь $r$ выражено в радиусах ямы, а штрих означает производную по $r$.
+Внутри $u_\ell=qr\,j_\ell(qr)$, где $q=\sqrt{E+19}$. Снаружи
+$u_\ell=A J+B Y$, где $J=kr\,j_\ell(kr)$, $Y=kr\,y_\ell(kr)$ и $k=\sqrt E$.
+Функции $j_\ell$ и $y_\ell$ — сферические функции Бесселя первого и второго рода.
+На границе $r=1$ непрерывны $u_\ell$ и $u_\ell'$. Из вронскиана $JY'-J'Y=k$
+получаем
+$$
+ A=\frac{u_\ell Y'-u_\ell'Y}{k},\qquad
+ B=\frac{u_\ell'J-u_\ell J'}{k}.
+$$
+Запишем $(A,B)=C(\cos\delta_\ell,-\sin\delta_\ell)$ и просуммируем
+вклады волн. Для проверки сходимости суммы ниже увеличим предел с 6 до 9.
+
+```{python}
+#| label: scattering
+def boundary(fun, ell, k):
+    """Значение kr f_ℓ(kr) и его производная по r при r = 1."""
+    f = fun(ell, k)
+    return k*f, k*(f + k*fun(ell, k, derivative=True))
+
+def phases(E, L=6, depth=19.):
+    E = np.atleast_1d(E)[None, :]
+    ell = np.arange(L+1)[:, None]
+    k = np.sqrt(E)
+    u, du = boundary(spherical_jn, ell, np.sqrt(E + depth))
+    J, dJ = boundary(spherical_jn, ell, k)
+    Y, dY = boundary(spherical_yn, ell, k)
+    A = (u*dY - du*Y)/k
+    B = (du*J - u*dJ)/k
+    return np.arctan2(-B, A)
+
+def partial(E, L=6):
+    ell = np.arange(L+1)[:, None]
+    return 4*(2*ell+1)*np.sin(phases(E, L))**2/np.atleast_1d(E)
+
+def section(E, L=6):
+    total = partial(E, L).sum(axis=0)
+    return total.item() if np.ndim(E) == 0 else total
+```
+
+Для измерения ошибок вычислим сечение на отдельной частой сетке.
+Контрольная энергия $E_*=0{,}68$ лежит между двумя узлами.
+При выборе новых энергий контрольные значения не используем.
+
+```{python}
+#| label: data-and-reference
+E11 = np.linspace(.4, .9, 11)
+S11 = section(E11)
+E_test = .68
+S_test = section(E_test)
+grid = np.linspace(E11[0], E11[-1], 20001)
+truth = section(grid)
+energy, ref = grid[::10], truth[::10]  # для рисунков достаточно 2001 точки
+
+def exact(ax, e=energy, y=ref, label='точно'):
+    ax.plot(e, y, color=blue, ls=dash, lw=3, label=label, zorder=4)
+
+def max_error(g, x=grid, target=truth):
+    return float(np.max(np.abs(g(x)-target)))
+
+def sample_plot(probe=False):
+    fig, ax = panel()
+    limits(ax)
+    exact(ax)
+    dots(ax, E11, S11, size=11)
+    if probe:
+        ax.axvline(E_test, color=grey, lw=1.6, ls=':')
+        dots(ax, [E_test], [S_test], blue, 10)
+        ax.text(.708, 27, '$E_*=0{,}68$', color=blue)
+    return fig, ax
+
+table(['$E_i$', '$S(E_i)$'], [[num(e, 2), num(y, 5)] for e, y in zip(E11, S11)])
+print('S(0,68) =', S_test)
+```
+
+```{python}
+#| label: fig-samples
+#| fig-alt: "Одиннадцать ординат. Вершина точной кривой лежит между двумя узлами."
+fig, ax = sample_plot()
+ax.legend(loc='upper left')
+plt.show()
+```
+
+```{python}
+#| label: fig-beam
+#| fig-alt: "Пучок электронов падает слева на сферическую потенциальную яму радиуса a."
+fig, ax = panel('', '', size=(8.2, 4.7))
+ax.set_aspect('equal')
+ax.axis('off')
+ax.add_patch(Circle((0, 0), .76, fc=blue, alpha=.12))
+ax.add_patch(Circle((0, 0), .76, fc='none', ec=blue, lw=2.4))
+for y in [-.28, 0, .28]:
+    arrow(ax, (-3.35, y), (-.94, y), red)
+ax.text(-2.2, .58, 'электроны', color=red, ha='center', fontsize=19)
+ax.text(-2.2, -.8, '$E$', color=red, ha='center', fontsize=26)
+for theta in np.deg2rad([-57, -24, 14, 47, 105]):
+    d = np.array([np.cos(theta), np.sin(theta)])
+    arrow(ax, .85*d, 2.03*d, green)
+arrow(ax, (0, 0), (.76, 0), blue, scale=14)
+ax.text(.3, -.4, '$a$', color=blue)
+ax.text(2.36, .98, 'рассеяние', color=green, ha='center', fontsize=18)
+ax.set(xlim=(-3.5, 3.54), ylim=(-1.95, 2.13))
+plt.show()
+```
+
+## Форма резонанса из фазового сдвига
+
+```{python}
+#| label: fig-partial
+#| fig-alt: "Резонанс почти целиком создаёт d-волна. У правого края заметен вклад остальных волн."
+d_wave = partial(energy)[2]
+fig, ax = panel()
+ax.plot(energy, d_wave, color=amber, lw=4.2, label='$d$-волна')
+ax.plot(energy, ref-d_wave, color=grey, label='остальные')
+exact(ax, label='сумма')
+limits(ax)
+ax.legend(loc='upper left', fontsize=16)
+plt.show()
+```
+
+Для $\ell=2$ вклад равен $S_2=(20/E)\sin^2\delta_2$.
+Вблизи резонанса $\sin\delta_2\ne0$, и
+$$
+S_2(E)=\frac{20/E}{1+\cot^2\delta_2(E)}.
+$$
+Обозначим через $E_r$ нуль $\cot\delta_2$. Вблизи него заменим
+котангенс касательной. Положим $\Gamma=-2/(d\cot\delta_2/dE)_{E_r}$.
+Применяем симметричную разность и проверяем результат при уменьшении шага.
+
+```{python}
+#| label: phase-width
+def cot_d(E):
+    val = 1/np.tan(phases(E, L=2)[2])
+    return val.item() if np.ndim(E) == 0 else val
+
+Er = brentq(cot_d, .62, .75)
+
+def phase_width(h):
+    return -4*h/(cot_d(Er+h)-cot_d(Er-h))
+
+Gamma = phase_width(1.e-5)
+print(f'Энергия по фазе {Er:.8f}, ширина по наклону {Gamma:.8f}')
+print('Доля d-волны при резонансе', 20/Er/section(Er))
+```
+
+```{python}
+#| label: fig-cot
+#| fig-alt: "Около энергии резонанса касательная близка к рассчитанному котангенсу фазы."
+fig, ax = panel('$E$', r'$\cot\delta_2$')
+ep = np.linspace(.584, .773, 501)
+zero(ax)
+ax.plot(ep, cot_d(ep), color=blue, ls=dash, label='расчёт')
+ax.plot(ep, -2*(ep-Er)/Gamma, color=amber, label='касательная')
+dots(ax, [Er], [0], amber, 10)
+ax.text(Er+.005, .32, '$E_r$', color=amber)
+ax.set(xlim=(.584, .773), ylim=(-3, 3.9), xticks=[.6, .65, .7, .75])
+ax.legend(loc='upper right')
+plt.show()
+```
+
+Заморозим медленно меняющийся множитель $20/E$ при $E_r$. Получим
+лоренцеву кривую с высотой $20/E_r$ и шириной $\Gamma$ на половине высоты.
+Будем обозначать произвольные параметры такой кривой через $A,C,G$.
+
+```{python}
+#| label: profile-code
+def profile(E, A, C, G):
+    return A/(1 + 4*((E-C)/G)**2)
+```
+
+```{python}
+#| label: fig-width
+#| fig-alt: "Ширина лоренцевой кривой на половине высоты равна Γ. Пунктир даёт точный вклад d-волны."
+fig, ax = panel('$E$', '$S_2(E)$')
+w = np.linspace(.53, .805, 800)
+H = 20/Er
+ax.plot(w, profile(w, H, Er, Gamma), color=amber, label='модель')
+exact(ax, w, partial(w)[2], 'расчёт')
+bounds = Er + np.array([-.5, .5])*Gamma
+ax.vlines(bounds, 0, H/2, color=grey, ls=':', lw=1.6)
+ax.hlines(H/2, .53, bounds[1], color=grey, lw=1.4, ls=':')
+arrow(ax, (bounds[0], H/2), (bounds[1], H/2), ink, '<->')
+ax.text(Er, H/2+1.4, r'$\Gamma$', ha='center', color=ink, fontsize=24)
+ax.set(xlim=(.53, .805), ylim=(0, 33), xticks=[.55, .6, .65, .7, .75, .8],
+       yticks=[0, H/2, H], yticklabels=['0', '$A/2$', '$A$'])
+ax.legend(loc='upper left', fontsize=15)
+plt.show()
+```
+
+Теперь у нас есть лишь 11 значений **полного** сечения. Подберём $A,C,G$,
+минимизируя $\sum_i[S(E_i)-g(E_i)]^2$. Начальное приближение задаём
+по высшей точке таблицы и длине отрезка. Фазу и параметры $E_r,\Gamma$
+в подгонку не передаём. На крыльях ожидать точного совпадения трудно,
+ведь в полном сечении есть вклад других парциальных волн.
+
+```{python}
+#| label: fit-isolated
+def fit_profile(E, y):
+    p0 = [y.max(), E[y.argmax()], np.ptp(E)/5]
+    limits = ([0., E.min(), 1.e-6], [np.inf, E.max(), np.inf])
+    return curve_fit(profile, E, y, p0=p0, bounds=limits)[0]
+
+params11 = fit_profile(E11, S11)
+
+def first_fit(E):
+    return profile(E, *params11)
+
+print('Высота, центр, ширина', params11)
+print('Прогноз и ошибка при E = 0,68', first_fit(E_test), first_fit(E_test)-S_test)
+```
+
+```{python}
+#| label: fig-first-fit
+#| fig-alt: "Оранжевая кривая близка к точному пику и проходит ниже точек на правом крыле."
+fig, ax = sample_plot()
+ax.plot(energy, first_fit(energy), color=amber, lw=3.8, label='подгонка')
+ax.legend(loc='upper left')
+plt.show()
+```
+
+```{python}
+#| label: fig-question
+#| fig-alt: "Нужно по чёрным точкам восстановить всю пунктирную кривую, в том числе при энергии 0,68."
+fig, ax = sample_plot(probe=True)
+plt.show()
+```
+
+
+## Как сложить полином из отдельных вкладов
+
+Возьмём три соседних узла исходной таблицы при $E=0{,}60$, $0{,}65$
+и $0{,}70$. На время перенумеруем их от 0 до 2. Чтобы средняя
+парабола обращалась в нуль на краях, возьмём произведение
+$(E-E_0)(E-E_2)$. Разделим его на значение при $E=E_1$. Получим
+$L_1(E_1)=1$. Точно так же построим две другие параболы.
+
+Для $N$ различных узлов получается формула Лагранжа
+$$
+L_i(E)=\prod_{j\ne i}\frac{E-E_j}{E_i-E_j},\qquad
+P_{N-1}(E)=\sum_{i=0}^{N-1}y_iL_i(E).
+$$
+Прямое вычисление требует $O(N^2)$ операций на аргумент. Функция
+принимает и массив аргументов $z$. Для проверки единичного вклада
+подаём на вход строку единичной матрицы вместо набора ординат.
+
+```{python}
+#| label: lagrange-code
+def lagrange(x, y, z):
+    p = 0
+    for i in range(len(x)):
+        L = 1
+        for j in range(len(x)):
+            if j != i:
+                L = L * (z-x[j])/(x[i]-x[j])
+        p = p + y[i]*L
+    return p
+```
+
+```{python}
+#| label: three-points
+E3, S3 = E11[4:7], S11[4:7]
+z3 = np.linspace(E3[0], E3[-1], 501)
+unit3 = np.eye(3)
+basis = np.array([lagrange(E3, row, z3) for row in unit3])
+parts = S3[:, None]*basis
+weights = np.array([lagrange(E3, row, E_test) for row in unit3])
+pieces = weights*S3
+colors3 = (blue, red, green)
+print('Высоты', S3)
+print('Веса, вклады и их сумма', weights, pieces, pieces.sum())
+```
+
+```{python}
+#| label: fig-basis
+#| fig-alt: "Три параболы Лагранжа. В любом из трёх узлов одна из них равна единице, две другие равны нулю."
+fig, ax = panel('$E$', '$L_i(E)$')
+for i, color in enumerate(colors3):
+    ax.plot(z3, basis[i], color=color, label=f'$L_{i}$')
+    dots(ax, [E3[i]], [1], color, 11)
+dots(ax, E3, np.zeros(3), size=9)
+zero(ax)
+ax.set(xlim=(.596, .704), ylim=(-.22, 1.33), xticks=E3, yticks=[0, .5, 1])
+ax.legend(loc='upper center', ncol=3, columnspacing=1.1)
+plt.show()
+```
+
+```{python}
+#| label: fig-lagrange-build
+#| fig-alt: "Слева три взвешенные параболы. Справа их сумма проходит через три значения сечения."
+fig, axes = plt.subplots(1, 2, figsize=(15.4, 4.35), sharey=True,
+                         gridspec_kw={'wspace': .11})
+for ax in axes:
+    axes_style(ax, '$E$', '')
+    ax.set(xlim=(.596, .704), ylim=(-4, 34), xticks=E3, yticks=[0, 10, 20, 30])
+    zero(ax)
+for i, color in enumerate(colors3):
+    axes[0].plot(z3, parts[i], color=color)
+    dots(axes[0], E3[i], S3[i], color, 10)
+dots(axes[0], E3, np.zeros(3))
+axes[0].set_ylabel('$S$')
+axes[0].set_title('Три слагаемых  $y_i L_i(E)$', fontsize=21)
+axes[1].plot(z3, parts.sum(axis=0), color=red)
+exact(axes[1], z3, section(z3))
+dots(axes[1], E3, S3, size=10)
+axes[1].set_title('Сумма и точная кривая', fontsize=21)
+plt.show()
+```
+
+```{python}
+#| label: lagrange-table
+table(['$E_i$', '$y_i$', '$L_i(0{,}68)$', '$y_iL_i(0{,}68)$'],
+      [[num(e, 2), num(y), num(w, 2), num(v)] for e, y, w, v in zip(E3, S3, weights, pieces)])
+```
+
+Для многократных вычислений используем барицентрическую форму того же
+полинома. Обозначим $w_i=1/\prod_{j\ne i}(E_i-E_j)$. Разделим
+$\sum_i y_i L_i$ на $\sum_i L_i=1$ и сократим общий множитель
+$\prod_j(E-E_j)$. Вне узлов
+$$
+P_{N-1}(E)=
+\frac{\sum_i w_i y_i/(E-E_i)}{\sum_i w_i/(E-E_i)}.
+$$
+В самих узлах возвращаем соответствующую ординату. Стоимость вычисления
+весов в общем случае $O(N^2)$, далее на каждый аргумент уходит $O(N)$.
+В основной части опытов пользуемся реализацией SciPy. Для воспроизводимости
+передаём детерминированные веса, нормируя все расстояния одним масштабом.
+
+```{python}
+#| label: barycentric
+def interpolant(x, y):
+    x = np.asarray(x, dtype=float)
+    dx = (x[:, None]-x[None, :])/np.ptp(x)
+    np.fill_diagonal(dx, 1.)
+    w = 1/np.prod(dx, axis=1)
+    return BarycentricInterpolator(x, y, wi=w)
+
+p11 = interpolant(E11, S11)
+err11 = p11(grid)-truth
+imax = np.argmax(abs(err11))
+print('При E = 0,68', p11(E_test))
+print('Наибольшее отклонение при E =', grid[imax], 'равно', err11[imax])
+print('Сечение в этой точке', truth[imax], 'полином', p11(grid[imax]))
+print('Минимальное значение полинома', np.min(p11(grid)))
+```
+
+```{python}
+#| label: fig-poly
+#| fig-alt: "Полином десятой степени проходит через все узлы, но даёт два ложных максимума и отрицательные значения."
+fig, ax = panel()
+ax.plot(energy, p11(energy), color=red, label='$P_{10}$')
+exact(ax)
+zero(ax)
+dots(ax, E11, S11, size=10)
+limits(ax, (-13, 61), [-10, 0, 20, 40, 60])
+ax.legend(loc='upper center', ncol=2, columnspacing=1.05)
+plt.show()
+```
+
+### Откуда берётся влияние узлов
+
+Для $S\in C^N$ обозначим $\omega_N(t)=\prod_i(t-E_i)$. В точке $E$,
+отличной от узлов, выберем $K=[S(E)-P_{N-1}(E)]/\omega_N(E)$.
+У $F(t)=S(t)-P_{N-1}(t)-K\omega_N(t)$ есть $N+1$ различных нулей.
+Применяя теорему Ролля $N$ раз, находим $\xi$ с $F^{(N)}(\xi)=0$.
+Отсюда $K=S^{(N)}(\xi)/N!$. В узлах формула выполняется непосредственно.
+
+$$
+ S(E)-P_{N-1}(E)=\frac{S^{(N)}(\xi)}{N!}\omega_N(E).
+$$
+
+Для изображения узлового произведения удобно перенести отрезок энергий
+в $[-1,1]$. Деление на постоянную полуширину меняет масштаб
+$\omega_N$, сохраняя расположение его нулей и экстремумов.
+
+```{python}
+#| label: nodal-product
+mid = (E11[0]+E11[-1])/2
+half = (E11[-1]-E11[0])/2
+
+def scale(E):
+    return (E-mid)/half
+
+def product(t, nodes):
+    return np.prod(np.asarray(t)[..., None]-nodes, axis=-1)
+
+omega = product(scale(grid), scale(E11))
+change = .1
+response = change*lagrange(E11, np.eye(11)[5], grid)
+print('Максимальный отклик на сдвиг одной ординаты', abs(response).max())
+```
+
+```{python}
+#| label: fig-product
+#| fig-alt: "На равномерной сетке и узловое произведение, и ошибка велики в крайних промежутках."
+fig, axes = plt.subplots(2, 1, figsize=(8.5, 6), sharex=True, gridspec_kw={'hspace': .23})
+for ax, u, label, name, color in zip(axes, [abs(omega), abs(err11)],
+        ['отн. ед.', '$|S-P_{10}|$'], ['Произведение', 'Модуль ошибки'], [grey, red]):
+    axes_style(ax, '', label)
+    v = u/u.max() if ax is axes[0] else u
+    ax.plot(grid, v, color=color, lw=2.7)
+    ax.set(xlim=(.387, .913), ylim=(-.06*v.max(), 1.13*v.max()))
+    ax.text(.5, .82, name, color=color, ha='center', transform=ax.transAxes, fontsize=18)
+    dots(ax, E11, np.zeros(11), size=7)
+axes[-1].set(xlabel='$E$', xticks=[.4, .5, .6, .7, .8, .9])
+plt.show()
+```
+
+```{python}
+#| label: fig-perturbation
+#| fig-alt: "При добавке 0,1 к средней ординате полином меняется у обоих краёв на 0,615."
+fig, ax = panel('$E$', r'$\Delta P_{10}$')
+ax.plot(grid, response, color=red)
+zero(ax)
+dots(ax, E11, change*np.eye(11)[5], size=9)
+ax.annotate('$+0{,}1$', xy=(E11[5], change), xytext=(.65, .35),
+            ha='center', arrowprops=dict(arrowstyle='->', color=ink))
+limits(ax, (-.21, .68), [-.2, 0, .2, .4, .6])
+plt.show()
+```
+
+## Как выбрать одиннадцать энергий
+
+Полиномы Чебышёва задаются соотношением $T_k(\cos\theta)=\cos(k\theta)$.
+Формула сложения косинусов даёт $T_0=1$, $T_1=x$ и
+$T_{k+1}=2xT_k-T_{k-1}$. Старший коэффициент при $k\ge1$ равен $2^{k-1}$.
+
+Рассмотрим три полинома со старшим членом $x^3$. Максимум модуля $x^3$
+равен единице. У $x^3-x$ экстремумы лежат при $x=\pm 1/\sqrt3$,
+а максимум модуля равен $2/(3\sqrt3)$. У $T_3/4=x^3-3x/4$
+все четыре крайних значения равны по модулю $1/4$.
+
+```{python}
+#| label: fig-cheb-wave
+#| fig-alt: "Первые полиномы Чебышёва на отрезке от −1 до 1."
+u = np.linspace(-1, 1, 2001)
+fig, ax = panel('$x$', '$T_k(x)$')
+T = chebvander(u, 3)
+for k, color in zip([1, 2, 3], [grey, red, green]):
+    ax.plot(u, T[:, k], color=color, label=f'$T_{k}$')
+zero(ax)
+ax.set(xlim=(-1.03, 1.03), ylim=(-1.13, 1.55), xticks=[-1, -.5, 0, .5, 1],
+       yticks=[-1, 0, 1])
+ax.legend(loc='upper center', ncol=3, columnspacing=1.2)
+plt.show()
+```
+
+```{python}
+#| label: fig-three-monic
+#| fig-alt: "Три кубических полинома с единичным старшим коэффициентом. Наименьший размах у T₃/4."
+fig, axes = plt.subplots(1, 3, figsize=(16.2, 3.95), sharey=True,
+                         gridspec_kw={'wspace': .13})
+curves = [u**3, u**3-u, T[:, 3]/4]
+heights = [1., 2/(3*np.sqrt(3)), .25]
+for ax, v, h, color, name in zip(axes, curves, heights, [grey, red, green],
+                                ['$x^3$', '$x^3-x$', '$T_3(x)/4$']):
+    axes_style(ax, '$x$', '')
+    ax.axhspan(-h, h, color=color, alpha=.09)
+    ax.hlines([-h, h], -1, 1, color=color, ls=':', lw=1.6)
+    ax.plot(u, v, color=color)
+    zero(ax)
+    ax.set(xlim=(-1.03, 1.03), ylim=(-1.1, 1.1), xticks=[-1, 0, 1],
+           yticks=[-1, -.5, 0, .5, 1])
+    ax.set_title(name+r'    $\max |p|$ = '+num(h, 3).rstrip('0').rstrip(','), color=color, fontsize=20)
+plt.show()
+```
+
+Сформулируем свойство без доказательства. Среди всех полиномов со старшим
+членом $x^N$ наименьший максимум модуля на $[-1,1]$ имеет
+$2^{1-N}T_N(x)$. Значит, для уменьшения узлового множителя в оценке
+ошибки следует взять **нули** $T_N$. Это утверждение касается оценки,
+а действительную ошибку на сечении нужно измерить.
+
+### Шаг 1. Задаём узлы
+
+Решаем $\cos(N\theta)=0$ в $0<\theta<\pi$ и переходим от $x$ к $E$.
+Благодаря симметрии нулей можно поставить перед косинусом знак минус
+и получить энергии в порядке возрастания. Точки концов в набор не входят.
+При $N=11$ один из корней попадает в середину отрезка и совпадает с прежним узлом.
+
+```{python}
+#| label: cheb-code
+def cheb_nodes(N):
+    j = np.arange(N)
+    theta = (j + .5)*np.pi/N
+    return mid - half*np.cos(theta)
+
+Ec = cheb_nodes(11)
+```
+
+```{python}
+#| label: fig-roots
+#| fig-alt: "Нули T₁₁ расположены ближе друг к другу у краёв. Внизу показаны обе сетки по энергии."
+fig, (ax, bx) = plt.subplots(2, 1, figsize=(8.8, 6.1), gridspec_kw={
+    'height_ratios': [1.7, 1], 'hspace': .65})
+axes_style(ax, '$x$', '$T_{11}(x)$')
+ax.plot(u, chebval(u, np.eye(12)[11]), color=green)
+zero(ax)
+dots(ax, scale(Ec), np.zeros(11), green, 8)
+ax.set(xlim=(-1.04, 1.04), ylim=(-1.15, 1.15), yticks=[-1, 0, 1],
+       xticks=[-1, -.5, 0, .5, 1])
+axes_style(bx)
+for j, x, color, name in [(1, E11, ink, 'равномерно'), (0, Ec, green, 'нули $T_{11}$')]:
+    bx.hlines(j, .4, .9, color=grey, lw=1.2)
+    dots(bx, x, np.full(11, j), color, 9)
+    bx.text(.65, j+.18, name, color=color, ha='center', fontsize=16)
+bx.set(xlim=(.39, .91), ylim=(-.34, 1.68), yticks=[], ylabel='',
+       xticks=[.4, .5, .6, .7, .8, .9])
+bx.spines['left'].set_visible(False)
+plt.show()
+```
+
+### Шаг 2. Получаем значения сечения в выбранных узлах
+
+Не переносим старые ординаты на новые абсциссы. В нашем опыте сохраним
+известную пару с энергией $0{,}65$ и сделаем ровно десять новых расчётов.
+Прежнюю равномерную таблицу оставляем для остальных методов.
+
+```{python}
+#| label: cheb-data
+Ec[5] = E11[5]  # совпадающий узел записываем точно
+new = np.arange(11) != 5
+Sc = np.empty_like(Ec)
+Sc[5] = S11[5]
+Sc[new] = section(Ec[new])
+print('Шаг у края и в середине', np.diff(Ec)[[0, 5]])
+print('Узлы, энергии, сечения')
+print(np.round(np.column_stack([scale(Ec), Ec, Sc]), 6))
+```
+
+```{python}
+#| label: fig-cheb-data
+#| fig-alt: "Десять новых измерений и одна общая точка при энергии 0,65. В области узкого пика отсчёты редки."
+fig, ax = panel()
+exact(ax)
+limits(ax)
+dots(ax, Ec[new], Sc[new], green, 10, label='новые')
+dots(ax, Ec[5], Sc[5], ink, 11, label='прежняя')
+ax.legend(loc='upper left', fontsize=16)
+plt.show()
+```
+
+### Шаг 3. Находим коэффициенты интерполяционного полинома
+
+Для любой таблицы из $N$ пар строим
+$P_{N-1}(E)=\sum_{k=0}^{N-1}c_kT_k(x)$, где $x=(E-0{,}65)/0{,}25$.
+Условие совпадения с таблицей даёт систему $Ac=y$,
+$A_{ik}=T_k(x_i)$. В функции `chebvander` каждый столбец соответствует
+одному значению $k$. Функция `chebval` вычисляет сумму по рекуррентной
+схеме Кленшоу. Прямое решение плотной системы требует $O(N^3)$ операций,
+одна оценка суммы — $O(N)$. Для одиннадцати точек систему удобно увидеть целиком.
+
+```{python}
+#| label: cheb-build
+def cheb_curve(E, y):
+    x = scale(E)
+    A = chebvander(x, len(E)-1)
+    c = np.linalg.solve(A, y)
+    return lambda z: chebval(scale(z), c)
+```
+
+```{python}
+#| label: cheb-solution
+pc11 = cheb_curve(Ec, Sc)
+old_basis = cheb_curve(E11, S11)
+matrix = chebvander(scale(Ec), 10)
+coeff = np.linalg.solve(matrix, Sc)
+print('Строка для E = 0,65', matrix[5])
+print('Коэффициенты в порядке возрастания степени', coeff)
+print('При E = 0,68 в старых и новых узлах', old_basis(E_test), pc11(E_test))
+print('Ошибки на отрезке', max_error(p11), max_error(pc11))
+print('Минимум на новой сетке', np.min(pc11(grid)))
+```
+
+В нулях $T_N$ столбцы $A$ ортогональны. Это даёт дополнительную
+проверку решения. Действительно, при $\theta_j=(j+1/2)\pi/N$ сумма
+$\sum_j\cos(m\theta_j)$ равна нулю для $1\le m<2N$.
+Это следует из суммы геометрической прогрессии для $\exp(im\theta_j)$
+после взятия действительной части. Преобразуя произведение косинусов
+в сумму, получаем $A^\mathsf{T}A=\operatorname{diag}(N,N/2,\ldots,N/2)$.
+Порядок строк не влияет на результат. Поэтому $c_0$ равен среднему $y_i$,
+а $c_k=(2/N)\sum_i y_iT_k(x_i)$ при $k>0$.
+
+```{python}
+#| label: fig-budget
+#| fig-alt: "Максимальное отклонение от пунктира уменьшается с 56,20 до 7,57 при том же числе точек."
+fig, axes = plt.subplots(1, 2, figsize=(15.5, 4.65), sharey=True,
+                         gridspec_kw={'wspace': .1})
+for ax, x, y, g, color, name in zip(axes, [E11, Ec], [S11, Sc], [p11, pc11],
+                        [red, green], ['Равномерная сетка', 'Узлы Чебышёва']):
+    axes_style(ax, '$E$', '')
+    zero(ax)
+    ax.plot(energy, g(energy), color=color)
+    exact(ax)
+    dots(ax, x, y, size=8)
+    limits(ax, (-13, 61), [-10, 0, 20, 40, 60])
+    ax.set_title(name, color=color, fontsize=21)
+axes[0].set_ylabel('$S(E)$')
+plt.show()
+```
+
+```{python}
+#| label: fig-cheb-curve
+#| fig-alt: "Между центральным узлом и ближайшим соседом справа скрыта вершина резонанса."
+fig, ax = panel()
+ax.plot(energy, pc11(energy), color=green, label='$P_{10}$')
+exact(ax)
+dots(ax, Ec, Sc, size=9)
+zero(ax)
+limits(ax, (-4, 34))
+ax.legend(loc='upper left')
+plt.show()
+```
+
+### Шаг 4. Меняем число энергий
+
+Сравним **отдельные** расчёты при разном $N$. Множества нулей $T_{11}$
+и $T_{21}$ совпадают только в центре. Равномерную сетку, напротив,
+можно удвоить по числу промежутков, сохранив старые точки.
+При большом $N$ равномерные узлы приводят к сильным колебаниям.
+Ограничим этот опыт значением $N=21$ и независимо проверим полином
+прямой формулой Лагранжа.
+
+```{python}
+#| label: compare-grids
+cheb_runs = {11: (Ec, Sc, pc11)}
+for N in (21, 41):
+    x = cheb_nodes(N)
+    y = section(x)
+    cheb_runs[N] = (x, y, cheb_curve(x, y))
+
+uniform_runs = {11: (E11, S11, p11)}
+for N in (13, 15, 17, 19, 21):
+    x = np.linspace(.4, .9, N)
+    y = section(x)
+    uniform_runs[N] = (x, y, interpolant(x, y))
+
+pc21, pc41 = cheb_runs[21][2], cheb_runs[41][2]
+p21 = uniform_runs[21][2]
+for name, runs in [('Равномерные', uniform_runs), ('Чебышёв', cheb_runs)]:
+    for N, (x, y, g) in runs.items():
+        print(name, N, 'максимум ошибки', max_error(g), 'S(0,68)', g(E_test))
+```
+
+```{python}
+#| label: fig-cheb-sequence
+#| fig-alt: "При 11, 21 и 41 узле Чебышёва максимум ошибки равен 7,57, 2,74 и 0,133."
+fig, axes = plt.subplots(1, 3, figsize=(16.4, 4.35), sharey=True,
+                         gridspec_kw={'wspace': .12})
+for ax, (N, (x, y, g)) in zip(axes, cheb_runs.items()):
+    axes_style(ax, '$E$', '')
+    ax.plot(energy, g(energy), color=green, lw=3.2)
+    exact(ax)
+    dots(ax, x, y, size=7 if N < 41 else 5.2)
+    ax.set(xlim=(.49, .85), ylim=(-4, 33), xticks=[.5, .6, .7, .8], yticks=[0, 10, 20, 30])
+    ax.set_title(f'$N={N}$     $e_N$ = '+num(max_error(g), 3 if N == 41 else 2), fontsize=20)
+axes[0].set_ylabel('$S(E)$')
+plt.show()
+```
+
+```{python}
+#| label: fig-convergence
+#| fig-alt: "При увеличении числа узлов максимальная ошибка полинома растёт на равномерной сетке и падает на чебышёвской."
+fig, ax = panel('$N$', '$e_N$')
+for runs, name, color in [(uniform_runs, 'равномерно', red), (cheb_runs, 'Чебышёв', green)]:
+    ax.semilogy(list(runs), [max_error(g) for _, _, g in runs.values()],
+                'o-', color=color, label=name, ms=9)
+ax.set_xticks([11, 15, 21, 31, 41])
+ax.set_ylim(.07, 5500)
+ax.legend(loc='upper right', fontsize=16)
+plt.show()
+```
+
+
+## Как сгладить ломаную на исходной сетке
+
+Вернём исходные $E_i,y_i$. Для двух соседних точек определим длину
+промежутка $h_i=E_{i+1}-E_i$ и наклон секущей $d_i=(y_{i+1}-y_i)/h_i$.
+Линейная интерполяция на этом промежутке даёт
+$y_i+d_i(E-E_i)$. В общем узле наклоны соседних отрезков могут различаться.
+
+```{python}
+#| label: linear-interpolation
+def broken(z):
+    return np.interp(z, E11, S11)
+
+secants = np.diff(S11)/np.diff(E11)
+print('Наклоны около E = 0,65', secants[4:6])
+print('Ломаная при E = 0,68', broken(E_test))
+```
+
+```{python}
+#| label: fig-broken-line
+#| fig-alt: "Отрезок между энергиями 0,65 и 0,70 проходит значительно ниже вершины резонанса."
+fig, ax = panel()
+ax.plot(E11, S11, color=grey, label='ломаная')
+exact(ax)
+dots(ax, E11, S11, size=10)
+ax.vlines(E_test, broken(E_test), S_test, color=red, lw=2.3)
+dots(ax, [E_test], [broken(E_test)], red, 10)
+ax.set(xlim=(.54, .76), ylim=(0, 34), xticks=[.55, .6, .65, .7, .75])
+ax.legend(loc='upper left', fontsize=16)
+plt.show()
+```
+
+### Условия сшивки
+
+Пусть на каждом промежутке стоит свой полином третьей степени $s_i(E)$.
+Кубический интерполяционный сплайн проходит через все точки и имеет
+непрерывные первую и вторую производные. На $n=N-1$ участках нужно
+определить $4n$ коэффициентов. Значения на концах каждого участка
+дают $2n$ уравнений, непрерывность производных во внутренних узлах
+даёт ещё $2(n-1)$. На каждой внешней границе к сплайну примыкает
+только один участок. Там нет второго кубика, с которым можно сравнить
+производные. Зададим два оставшихся условия явно.
+
+Для **естественного сплайна** положим $M_0=M_n=0$, где $M_i=s''(E_i)$.
+Это выбранные граничные условия. Они не следуют из физики рассеяния.
+Вторая производная кубика линейна, так что при $t=E-E_i$
+$$
+ s_i''(E)=M_i+\frac{M_{i+1}-M_i}{h_i}t.
+$$
+Интегрируя дважды и учитывая $s_i(E_i)=y_i$, получаем
+$$
+ s_i(E)=y_i+b_i t+\frac{M_i}2t^2+\frac{M_{i+1}-M_i}{6h_i}t^3.
+$$
+Из условия $s_i(E_{i+1})=y_{i+1}$ следует
+$b_i=d_i-h_i(2M_i+M_{i+1})/6$. Слева от $E_i$ наклон равен
+$d_{i-1}+h_{i-1}(M_{i-1}+2M_i)/6$. Приравнивая его к $b_i$, получаем
+$$
+h_{i-1}M_{i-1}+2(h_{i-1}+h_i)M_i+h_iM_{i+1}=6(d_i-d_{i-1}).
+$$
+После исключения крайних значений остаётся трёхдиагональная система
+размера $N-2$. В `solve_banded` средняя строка содержит главную диагональ,
+верхняя начинается со второго столбца, нижняя заканчивается в предпоследнем.
+
+```{python}
+#| label: curvature-code
+def curvature(x, y):
+    h = np.diff(x)
+    d = np.diff(y)/h
+    M = np.zeros(len(x))
+    if len(x) > 2:
+        ab = np.zeros((3, len(x)-2))
+        ab[1] = 2*(h[:-1]+h[1:])
+        ab[0, 1:] = ab[2, :-1] = h[1:-1]
+        M[1:-1] = solve_banded((1, 1), ab, 6*np.diff(d))
+    return M
+```
+
+Объект `PPoly` хранит коэффициенты по убыванию степени и сам находит
+интервал, в котором лежит аргумент. Построение требует $O(N)$ операций,
+поиск нужного участка на произвольной упорядоченной сетке — $O(\log N)$.
+Продолжение за пределы данных по умолчанию отключим.
+
+```{python}
+#| label: spline-code
+def natural(x, y):
+    x, y = np.asarray(x, float), np.asarray(y, float)
+    h = np.diff(x)
+    if len(x) < 2 or len(x) != len(y) or np.any(h <= 0):
+        raise ValueError('Нужны пары точек с возрастающими абсциссами.')
+    M = curvature(x, y)
+    b = np.diff(y)/h - h*(2*M[:-1]+M[1:])/6
+    c = np.vstack((np.diff(M)/(6*h), M[:-1]/2, b, y[:-1]))
+    return PPoly(c, x, extrapolate=False)
+```
+
+```{python}
+#| label: spline-results
+s11 = natural(E11, S11)
+print('В узле 0,65', 'наклон', s11(.65, 1), 'вторая производная', s11(.65, 2))
+print('При E = 0,68', s11(E_test), 'максимум ошибки на отрезке', max_error(s11))
+```
+
+Первый обзорный рисунок презентации строим здесь, когда все три метода
+уже реализованы. На всех трёх панелях одинаковые пределы осей.
+
+```{python}
+#| label: fig-methods
+#| fig-alt: "Полином, ломаная и сплайн через исходные точки в сравнении с точным сечением."
+def three_curves(y, curves, ylim=(-13, 62), yticks=(-10, 0, 20, 40, 60)):
+    fig, axes = plt.subplots(1, 3, figsize=(16.6, 5.05), sharey=True,
+                             gridspec_kw={'wspace': .11})
+    for ax, (g, color, name) in zip(axes, curves):
+        axes_style(ax, '$E$', '')
+        zero(ax)
+        ax.plot(energy, g(energy), color=color)
+        exact(ax)
+        dots(ax, E11, y, size=8)
+        limits(ax, ylim, yticks)
+        ax.set_xticks([.4, .6, .8])
+        ax.set_title(name, fontsize=22, color=color)
+    axes[0].set_ylabel('$S(E)$')
+    return fig, axes
+
+fig, axes = three_curves(S11, [(p11, red, 'Один полином'), (broken, grey, 'Ломаная'),
+                                (s11, violet, 'Кубический сплайн')])
+plt.show()
+```
+
+```{python}
+#| label: fig-smooth-joint
+#| fig-alt: "Ломаная имеет излом. У соседних кубических участков есть общая касательная в узле 0,65."
+fig, axes = plt.subplots(1, 2, figsize=(15.4, 4.04), sharey=True,
+                         gridspec_kw={'wspace': .09})
+for ax, name in zip(axes, ['Две секущие', 'Два участка сплайна']):
+    axes_style(ax, '$E$', '')
+    ax.set(xticks=E3, xlim=(.595, .705), ylim=(0, 33), yticks=[0, 10, 20, 30])
+    ax.set_title(name, fontsize=21)
+    exact(ax, z3, section(z3))
+    dots(ax, E3, S3, size=11)
+axes[0].plot(E3, S3, color=grey, lw=4)
+axes[0].set_ylabel('$S(E)$')
+for j, color in enumerate([violet, '#a265bc']):
+    v = np.linspace(E3[j], E3[j+1], 200)
+    axes[1].plot(v, s11(v), color=color, lw=4.5)
+v = np.array([.623, .679])
+axes[1].plot(v, S3[1]+s11(E3[1], 1)*(v-E3[1]), color=amber, lw=2.6)
+plt.show()
+```
+
+```{python}
+#| label: fig-derivatives
+#| fig-alt: "На всей сетке производные согласованы внутри, вторая производная сплайна на концах задана равной нулю."
+fig, axes = plt.subplots(2, 1, figsize=(8.8, 5.9), sharex=True, gridspec_kw={'hspace': .2})
+for ax, order, label, factor in zip(axes, [1, 2], ["$s'(E)$", r"$s''(E)/10^3$"], [1, 1000]):
+    axes_style(ax, '', label)
+    zero(ax)
+    ax.plot(energy, s11(energy, order)/factor, color=violet, lw=2.8)
+    dots(ax, E11, s11(E11, order)/factor, size=7.5)
+    ax.set_xlim(.38, .92)
+dots(axes[-1], E11[[0, -1]], [0, 0], amber, 11)
+axes[-1].set(xlabel='$E$', xticks=[.4, .5, .6, .7, .8, .9])
+plt.show()
+```
+
+```{python}
+#| label: fig-spline
+#| fig-alt: "Сплайн воспроизводит крылья без высоких ложных пиков, но недооценивает высоту резонанса."
+fig, ax = panel()
+limits(ax)
+ax.plot(E11, S11, color=grey, lw=2.1, label='ломаная')
+ax.plot(energy, s11(energy), color=violet, label='сплайн')
+exact(ax)
+dots(ax, E11, S11, size=9)
+ax.legend(loc='upper left', fontsize=16)
+plt.show()
+```
+
+```{python}
+#| label: local-table
+clean_methods = [('Ломаная', broken), ('Полином степени 10', p11),
+                 ('Кубический сплайн', s11), ('Лоренцева кривая', first_fit)]
+table(['По 11 точкам', '$S(0{,}68)$', 'Ошибка при $0{,}68$', 'Макс. ошибка'],
+      [[name, num(g(E_test), 2), num(abs(g(E_test)-S_test), 2), num(max_error(g), 2)]
+       for name, g in clean_methods])
+```
+
+## Положение, высота и ширина пика
+
+Ищем максимум в окрестности самого высокого отсчёта. Далее определяем
+пересечения с половиной **собственной** высоты кривой. Это определение
+ширины $W$ полного сечения без вычитания фона. Параметр $\Gamma$ выше
+был определён по фазе одной парциальной волны. В нашем примере пик один
+и с обеих сторон есть пересечения с нужным уровнем.
+
+```{python}
+#| label: peak-code
+def peak(g, left, right):
+    res = minimize_scalar(lambda e: -g(e), bounds=(left, right),
+                          method='bounded', options={'xatol': 1.e-11})
+    e = res.x
+    top = float(g(e))
+    level = lambda t: g(t) - top/2
+    lo = brentq(level, E11[0], e)
+    hi = brentq(level, e, E11[-1])
+    return np.array([e, top, hi-lo])
+```
+
+```{python}
+#| label: coarse-peak
+def spline_peak(x, y, spline):
+    i = np.argmax(y)
+    if i == 0 or i == len(x)-1:
+        raise ValueError('Для пика нужны точки с обеих сторон.')
+    return peak(spline, x[i-1], x[i+1])
+
+reference = peak(section, .56, .79)
+coarse = spline_peak(E11, S11, s11)
+print('Эталон и сплайн по 11 энергиям', reference, coarse, sep='\n')
+print('Относительные ошибки в процентах', 100*(coarse/reference-1))
+```
+
+```{python}
+#| label: fig-coarse
+#| fig-alt: "Для двух кривых ширины отмечены стрелками на разных уровнях. У сплайна вершина ниже, а ширина больше."
+fig, ax = panel()
+ax.plot(energy, s11(energy), color=violet, label='сплайн')
+exact(ax)
+dots(ax, E11, S11, size=9)
+for fun, par, color in [(section, reference, blue), (s11, coarse, violet)]:
+    lo = brentq(lambda t: fun(t)-par[1]/2, .4, par[0])
+    arrow(ax, (lo, par[1]/2), (lo+par[2], par[1]/2), color, '<->', 15)
+    dots(ax, par[0], par[1], color, 8)
+ax.set(xlim=(.53, .805), ylim=(0, 33), xticks=[.55, .6, .65, .7, .75, .8])
+ax.legend(loc='upper left', fontsize=16)
+plt.show()
+```
+
+### Где провести ещё десять расчётов?
+
+Отдельно проверим два способа дополнить **исходную** таблицу. В первом
+опыте вставим середины всех промежутков. Во втором найдём по данным самый
+высокий отсчёт и разделим два прилегающих промежутка на шесть частей каждый.
+Положение настоящего максимума для выбора энергий не требуется.
+
+```{python}
+#| label: refine-code
+def refine(x, y, near_peak):
+    if near_peak:
+        i = np.argmax(y)
+        extra = np.r_[np.linspace(x[i-1], x[i], 7)[1:-1],
+                      np.linspace(x[i], x[i+1], 7)[1:-1]]
+    else:
+        extra = (x[1:]+x[:-1])/2
+    xx = np.r_[x, extra]
+    yy = np.r_[y, section(extra)]
+    order = np.argsort(xx)
+    return xx[order], yy[order]
+```
+
+```{python}
+#| label: extra-energies
+Eu, Su = refine(E11, S11, False)
+Ea, Sa = refine(E11, S11, True)
+su, sa = natural(Eu, Su), natural(Ea, Sa)
+uniform_peak = spline_peak(Eu, Su, su)
+adapt_peak = spline_peak(Ea, Sa, sa)
+peaks = [coarse, uniform_peak, adapt_peak, reference]
+labels = ['11 исходных', '21 равномерно', '21 со сгущением', 'Точный расчёт']
+for name, par in zip(labels, peaks):
+    print(name, par, 'Ошибки в процентах', np.round(100*(par/reference-1), 5))
+print('Новые энергии вблизи пика', Ea[~np.isin(Ea, E11)])
+```
+
+```{python}
+#| label: fig-two-grids
+#| fig-alt: "Чёрные точки сохраняются. Дополнительные точки ставим в середины интервалов или концентрируем по обе стороны от 0,65."
+fig, axes = plt.subplots(2, 1, figsize=(8.9, 6.35), sharex=True,
+                         gridspec_kw={'hspace': .15})
+for ax, e, y, s, color, name in zip(axes, [Eu, Ea], [Su, Sa], [su, sa],
+                                  [red, green], ['равномерно', 'у вершины']):
+    axes_style(ax, '', '$S(E)$')
+    exact(ax)
+    ax.plot(energy, s(energy), color=violet, lw=2.2)
+    added = ~np.isin(e, E11)
+    dots(ax, e[added], y[added], color, 8)
+    dots(ax, E11, S11, ink, 7)
+    ax.text(.402, 24, name, fontsize=17, color=color)
+    limits(ax, (-1.6, 34), [0, 15, 30])
+axes[1].set_xlabel('$E$')
+plt.show()
+```
+
+```{python}
+#| label: peak-table
+table(['Сетка', r'$E_{\max}$', r'$S_{\max}$', '$W$', 'Ошибка $W$'],
+      [[name, num(e, 5), num(y, 3), num(w, 5),
+        num(100*abs(w/reference[2]-1), 2)+' %' if name != labels[-1] else '—']
+       for name, (e, y, w) in zip(labels, peaks)])
+```
+
+```{python}
+#| label: between-nodes
+test_runs = [('Сплайн, 11 точек', s11), ('Сплайн, 21 равномерно', su),
+             ('Сплайн, 21 со сгущением', sa), ('Точный расчёт', section)]
+table(['Кривая', '$S(0{,}68)$', 'Модуль ошибки'],
+      [[name, num(g(E_test), 4), num(abs(g(E_test)-S_test), 4) if g != section else '—']
+       for name, g in test_runs])
+```
+
+
+## Добавим шум к исходным одиннадцати точкам
+
+Сохраняем энергии и независимо смещаем каждую ординату. Пусть
+$\widetilde y_i=S(E_i)+\varepsilon_i$, где $\varepsilon_i$ имеют
+нормальное распределение со средним нулём и стандартным отклонением
+$0{,}6$ для безразмерного сечения $S$. Это учебная модель измерения.
+Фиксируем начальное состояние генератора. Полученный массив `observed`
+используем во всех опытах с шумом.
+
+```{python}
+#| label: noise-code
+rng = np.random.default_rng(42)
+noise = rng.normal(0, .6, size=len(E11))
+observed = S11 + noise
+```
+
+```{python}
+#| label: fig-noise
+#| fig-alt: "Случайные отклонения одиннадцати точек от точного сечения. На левом крыле шум сопоставим с самой величиной."
+fig, ax = panel()
+exact(ax)
+ax.vlines(E11, S11, observed, color=grey, lw=2)
+ax.plot(E11, S11, 'o', mfc='white', mec=blue, mew=1.5, ms=10, zorder=5)
+dots(ax, E11, observed, ink, 8, label='с шумом')
+limits(ax, (-1.6, 34))
+ax.legend(loc='upper left', fontsize=17)
+plt.show()
+```
+
+```{python}
+#| label: noisy-curves
+pn = interpolant(E11, observed)
+sn = natural(E11, observed)
+noise_params = fit_profile(E11, observed)
+
+def broken_noise(z):
+    return np.interp(z, E11, observed)
+
+def fit_noise(z):
+    return profile(z, *noise_params)
+
+noisy_methods = [broken_noise, pn, sn, fit_noise]
+print('Энергия, исходное сечение, шум, измерение')
+print(np.round(np.column_stack([E11, S11, noise, observed]), 5))
+print('Параметры подгонки с шумом', noise_params)
+```
+
+```{python}
+#| label: fig-noisy-curves
+#| fig-alt: "Полином, сплайн и подгонка лоренцевой кривой по одной и той же серии с шумом."
+fig, axes = three_curves(observed, [(pn, red, 'Полином'), (sn, violet, 'Сплайн'),
+                                    (fit_noise, amber, 'Подгонка')])
+plt.show()
+```
+
+Отделим изменение ответа из-за шума от общей ошибки. Для этого будем
+вычитать кривую, полученную выбранным методом на чистой таблице,
+из результата того же метода на данных с шумом. В последнем столбце
+покажем максимум модуля этой разности на всём отрезке. С одной реализацией
+нельзя судить о среднем качестве метода.
+
+```{python}
+#| label: noise-table
+table(['Метод', 'Без шума', 'С шумом', 'Макс. изменение'],
+      [[name, num(g(E_test), 4), num(h(E_test), 4),
+        num(np.max(abs(h(grid)-g(grid))), 2)]
+       for (name, g), h in zip(clean_methods, noisy_methods)])
+```
+
+## Прямая на левом крыле
+
+Иногда требуется лишь средний наклон на небольшом участке.
+Возьмём первые четыре измерения при $0{,}40\le E\le0{,}55$.
+Ищем прямую $g(E)=kE+b$. Погрешностью энергии пренебрегаем.
+При одинаковой точности измерений естественно дать им одинаковый вес.
+
+```{python}
+#| label: left-wing
+wing_E, wing_y = E11[:4], observed[:4]
+wing_z = np.linspace(wing_E[0], wing_E[-1], 401)
+
+def wing_panel():
+    fig, ax = panel()
+    exact(ax, wing_z, section(wing_z))
+    dots(ax, wing_E, wing_y, size=11)
+    ax.set(xlim=(.387, .563), ylim=(0, 3.04), xticks=wing_E, yticks=[0, 1, 2, 3])
+    return fig, ax
+```
+
+```{python}
+#| label: fig-wing
+#| fig-alt: "Четыре измерения слева от резонанса. Локальный минимум при энергии 0,45 возник из-за шума."
+fig, ax = wing_panel()
+ax.plot(wing_z, sn(wing_z), color=violet, label='сплайн')
+ax.legend(loc='upper left')
+plt.show()
+```
+
+Минимизируем сумму квадратов **вертикальных** отклонений
+$$
+Q(k,b)=\sum_{i=0}^{m-1}(\widetilde y_i-kE_i-b)^2.
+$$
+Равенство $\partial Q/\partial b=0$ означает, что сумма остатков равна нулю.
+Следовательно, $b=\overline y-k\overline E$, где черта означает среднее
+по выбранным измерениям. Теперь
+$$
+Q(k)=\sum_i[(\widetilde y_i-\overline y)-k(E_i-\overline E)]^2.
+$$
+Условие $dQ/dk=0$ даёт
+$$
+k=\frac{\sum_i(E_i-\overline E)(\widetilde y_i-\overline y)}
+        {\sum_i(E_i-\overline E)^2}.
+$$
+Если энергии не все одинаковы, знаменатель положителен, и минимум
+единственен. На нахождение средних и двух сумм нужно $O(m)$ операций.
+
+```{python}
+#| label: line-fit-code
+def fit_line(E, y):
+    x = E - E.mean()
+    v = y - y.mean()
+    k = (x @ v)/(x @ x)
+    b = y.mean() - k*E.mean()
+    return k, b
+```
+
+```{python}
+#| label: line-fit-results
+k_fit, b_fit = fit_line(wing_E, wing_y)
+
+def fitted_line(z):
+    return k_fit*z + b_fit
+
+residual = wing_y-fitted_line(wing_E)
+Qmin = residual @ residual
+Qflat = np.sum((wing_y-wing_y.mean())**2)
+print('Средние', wing_E.mean(), wing_y.mean())
+print('Наклон и свободный член', k_fit, b_fit)
+print('Остатки', residual, 'сумма квадратов', Qmin)
+print('Для горизонтальной прямой через среднее', Qflat)
+print('Формальное продолжение прямой к пику', fitted_line(E_test))
+```
+
+```{python}
+#| label: fig-residuals
+#| fig-alt: "Красные вертикальные отрезки показывают отклонения измерений от прямой наименьших квадратов."
+fig, ax = wing_panel()
+ax.plot(wing_z, fitted_line(wing_z), color=green, label='прямая МНК')
+ax.vlines(wing_E, fitted_line(wing_E), wing_y, color=red, lw=3.5, zorder=5)
+ax.legend(loc='upper left', fontsize=16)
+plt.show()
+```
+
+```{python}
+#| label: fig-slope
+#| fig-alt: "После исключения свободного члена сумма квадратов имеет единственный минимум по наклону."
+slopes = np.linspace(-3, 29, 401)
+centered = wing_y-wing_y.mean()
+q_values = np.sum((centered-slopes[:, None]*(wing_E-wing_E.mean()))**2, axis=1)
+fig, ax = panel('$k$', '$Q(k)$')
+ax.plot(slopes, q_values, color=green)
+ax.vlines(k_fit, 0, Qmin, color=grey, ls=':', lw=1.8)
+dots(ax, k_fit, Qmin, red, 11)
+ax.set(xlim=(-3, 29), ylim=(0, 4.65), xticks=[0, 5, 10, 15, 20, 25], yticks=[0, 1, 2, 3, 4])
+ax.text(k_fit, 1.65, '$k=12{,}89$', ha='center', color=red)
+plt.show()
+```
+
+## Оставим шесть точек слева
+
+Отключаем шум. Оставляем из исходной таблицы только значения от
+$0{,}40$ до $0{,}65$ включительно. Остальные пять пар используем для
+проверки. За последним узлом продолжаем полином пятой степени целиком,
+а у сплайна — последний кубический участок. Нулевая вторая производная
+в крайнем узле не обязывает этот участок быть линейным.
+
+```{python}
+#| label: six-points
+E6, S6 = E11[:6], S11[:6]
+p5 = interpolant(E6, S6)
+s6 = natural(E6, S6)
+
+def extend_spline(z):
+    return s6(z, extrapolate=True)
+
+outside = np.array([.625, .65, .68, .70, .80, .90])
+print('Энергия, точное значение, полином и продолжение сплайна')
+print(np.column_stack([outside, section(outside), p5(outside), extend_spline(outside)]))
+```
+
+```{python}
+#| label: fig-six
+#| fig-alt: "Данные обрываются при 0,65 на восходящем склоне. Будущая вершина находится вне таблицы."
+fig, ax = panel()
+limits(ax)
+ax.axvspan(E6[-1], .9, color=grey, alpha=.09)
+ax.axvline(E6[-1], color=grey, ls=':', lw=1.6)
+exact(ax)
+dots(ax, E6, S6, size=11)
+ax.text(.51, 27, '6 точек', ha='center', color=ink)
+ax.text(.8, 24, 'прогноз', ha='center', color=grey)
+ax.set_xticks([.4, .5, .6, .65, .7, .8, .9])
+plt.show()
+```
+
+```{python}
+#| label: fig-outside
+#| fig-alt: "Продолжения расходятся сразу за 0,65. Обе кривые продолжают расти там, где сечение уже убывает."
+fig, ax = panel()
+window = np.linspace(.54, .702, 501)
+ax.axvspan(E6[-1], .702, color=grey, alpha=.09)
+ax.axvline(E6[-1], color=grey, ls=':', lw=1.6)
+exact(ax, window, section(window))
+ax.plot(window, p5(window), color=red, label='$P_5$')
+ax.plot(window, extend_spline(window), color=violet, label='сплайн')
+dots(ax, E6, S6, size=10)
+ax.set(xlim=(.54, .702), ylim=(0, 99), xticks=[.55, .6, .65, .68, .70],
+       yticks=[0, 20, 40, 60, 80])
+ax.legend(loc='upper left')
+plt.show()
+```
+
+```{python}
+#| label: extrapolation-table
+table(['$E$', 'Точно', '$P_5$', 'Последний кубик'],
+      [[num(e, 3), num(section(e), 2), num(p5(e), 2), num(extend_spline(e), 2)]
+       for e in outside])
+```
+
+При $E=0{,}68$ обе кривые ещё растут, тогда как настоящее сечение
+уже прошло максимум. При $E=0{,}80$ продолженный кубик даёт отрицательное
+сечение. В точках слева согласие с данными само по себе не определяет
+вид продолжения. Например, к $P_5$ можно добавить
+$D\prod_{i=0}^5(E-E_i)/\prod_{i=0}^5(0{,}68-E_i)$ с любым $D$.
+Все шесть значений сохранятся, а прогноз при $0{,}68$ изменится на $D$.
+
+
+## Независимые проверки
+
+Проверим расчёт сечения при нулевой глубине и с бо́льшим числом волн,
+построим тот же полином тремя способами и повторим оценку максимума
+на удвоенной контрольной сетке. Проверки с конкретными числами относятся
+к параметрам этой лекции.
+
+```{python}
+#| label: check-physics
+assert np.max(abs(np.sin(phases(E11, depth=0)))) < 1.e-12
+assert np.max(abs(section(grid, 9)-truth)) < 1.e-9
+assert abs(cot_d(Er)) < 1.e-9
+assert abs(phase_width(5.e-6)-Gamma) < 1.e-8
+assert abs(reference[0]-.66756192) < 1.e-7
+assert abs(reference[1]-30.61700) < 1.e-5
+assert reference[0] < Er and .0756 < reference[2] < .0757
+assert np.isclose(first_fit(params11[1]), params11[0])
+assert np.isclose(first_fit(params11[1]+params11[2]/2), params11[0]/2)
+np.testing.assert_allclose([S_test, first_fit(E_test), broken(E_test)],
+                           [27.68357, 28.44334, 21.01148], atol=2.e-4)
+print('Сечение, резонанс и подгонка проверены.')
+```
+
+```{python}
+#| label: check-polynomials
+np.testing.assert_allclose(basis.sum(axis=0), 1., atol=1.e-13)
+np.testing.assert_allclose(parts.sum(axis=0), lagrange(E3, S3, z3), atol=1.e-13)
+np.testing.assert_allclose(weights, [-.12, .64, .48], atol=1.e-13)
+np.testing.assert_allclose(p11(energy), lagrange(E11, S11, energy), atol=1.e-10)
+np.testing.assert_allclose(old_basis(energy), p11(energy), atol=1.e-10)
+shifted = interpolant(E11, S11+change*np.eye(11)[5])
+np.testing.assert_allclose(shifted(grid)-p11(grid), response, atol=1.e-10)
+assert new.sum() == 10 and sum(np.isclose(Ec[:, None], E11).any(axis=1)) == 1
+np.testing.assert_allclose(Sc, section(Ec), atol=1.e-12)
+np.testing.assert_allclose(matrix.T @ matrix, np.diag([11]+[5.5]*10), atol=1.e-12)
+np.testing.assert_allclose(coeff, (matrix.T @ Sc)/np.diag(matrix.T @ matrix), atol=1.e-11)
+np.testing.assert_allclose(product(u, scale(Ec)), np.cos(11*np.arccos(u))/1024, atol=1.e-14)
+fine = np.linspace(.4, .9, 40001)
+target_fine = section(fine)
+for runs in (uniform_runs, cheb_runs):
+    for N, (x, y, g) in runs.items():
+        np.testing.assert_allclose(g(x), y, atol=1.e-10)
+        np.testing.assert_allclose(g(energy), lagrange(x, y, energy), atol=1.e-6, rtol=1.e-7)
+        np.testing.assert_allclose(max_error(g), max_error(g, fine, target_fine), rtol=2.e-5)
+assert max_error(pc41) < max_error(pc21) < max_error(pc11) < max_error(p11)
+assert abs(pc11(E_test)-S_test) > abs(p11(E_test)-S_test)
+print('Проверены базис, узлы, коэффициенты и ошибки полиномов.')
+```
+
+Сверим сплайн и обе его производные с `CubicSpline`. Положение максимума
+и ширину независимо получим по корням полиномов на каждом участке.
+
+```{python}
+#| label: check-splines
+for x, y, s in [(E11, S11, s11), (Eu, Su, su), (Ea, Sa, sa),
+                (E11, observed, sn), (E6, S6, s6)]:
+    other = CubicSpline(x, y, bc_type='natural')
+    z = np.linspace(x[0], x[-1], 3001)
+    for k in range(3):
+        np.testing.assert_allclose(s(z, k), other(z, k), rtol=1.e-9, atol=1.e-8)
+    np.testing.assert_allclose(s(x), y, atol=1.e-11)
+    assert np.max(abs(s(x[[0, -1]], 2))) < 1.e-8
+    assert np.isnan(s(x[-1]+.01))
+
+for x, y, s, par in [(E11, S11, s11, coarse), (Eu, Su, su, uniform_peak),
+                     (Ea, Sa, sa, adapt_peak)]:
+    assert np.all(np.isin(E11, x)) and np.allclose(y, section(x))
+    assert not np.any(np.isclose(x, E_test))
+    extrema = s.derivative().roots(extrapolate=False)
+    assert abs(extrema[np.argmax(s(extrema))]-par[0]) < 1.e-7
+    intersections = s.solve(par[1]/2, extrapolate=False)
+    assert len(intersections) == 2 and abs(np.ptp(intersections)-par[2]) < 1.e-9
+assert len(np.unique(Eu)) == len(np.unique(Ea)) == 21
+assert abs(adapt_peak[2]-reference[2]) < abs(uniform_peak[2]-reference[2])
+assert abs(sa(E_test)-S_test) < .0017
+print('Проверены сшивка, граничные условия и измерение ширины.')
+```
+
+Последняя проверка касается шума, МНК и экстраполяции. Для прямой
+сопоставим явную формулу с решением прямоугольной системы методом
+наименьших квадратов. Остатки должны быть ортогональны столбцам матрицы.
+
+```{python}
+#| label: check-observations
+np.testing.assert_allclose(observed-noise, S11)
+for g in [pn, sn, broken_noise]:
+    np.testing.assert_allclose(g(E11), observed, atol=1.e-12)
+design = np.column_stack([wing_E, np.ones_like(wing_E)])
+independent = np.linalg.lstsq(design, wing_y, rcond=None)[0]
+np.testing.assert_allclose([k_fit, b_fit], independent, atol=1.e-12)
+np.testing.assert_allclose(design.T @ residual, 0., atol=1.e-12)
+assert Qmin < Qflat and Qmin <= q_values.min()+1.e-12
+assert np.array_equal(E6, E11[:6]) and np.array_equal(S6, S11[:6])
+np.testing.assert_allclose(p5(outside), lagrange(E6, S6, outside), rtol=1.e-9)
+np.testing.assert_allclose(extend_spline(outside),
+                           CubicSpline(E6, S6, bc_type='natural')(outside), atol=1.e-9)
+assert extend_spline(.80) < 0 < section(.8)
+np.testing.assert_allclose([p5(.68), extend_spline(.68)], [55.49336, 37.39382], atol=1.e-4)
+print('Все проверки пройдены.')
+```
+
+**Для самостоятельной проверки.** Измените начальное состояние
+генератора шума и повторите подгонку прямой. Какие выводы относятся
+именно к данной реализации шума? Затем верните исходные данные и
+посмотрите, как изменится прогноз при $0{,}68$, если открыть седьмую
+точку с энергией $0{,}70$.

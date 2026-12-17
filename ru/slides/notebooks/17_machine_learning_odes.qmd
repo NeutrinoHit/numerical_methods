@@ -1,0 +1,1409 @@
+---
+title: "Машинное обучение для дифференциальных уравнений — код к лекции 17"
+lang: ru
+jupyter: python3
+---
+
+<!-- Запускать сверху вниз. Каждая вставка на слайде ссылается на label одной ячейки. -->
+
+**Пройдёт ли маятник через верх?** Это численный эксперимент. Датчик даёт
+угол, а закон момента сил скрыт. Калибровочные записи и начало контрольного
+броска получим из одной модели. Продолжение контрольного броска откроем
+только после двух прогнозов. Для демонстрации в аудитории можно остановиться
+перед ячейкой `reveal-film` и собрать голоса.
+
+Требуются Python 3, NumPy, SciPy, Matplotlib и IPython. Обучение идёт на
+процессоре. Готовые веса и внешние файлы с данными не нужны. В конце
+можно изменить скорость нового броска, сохранив обученную сеть.
+
+```{python}
+#| label: setup
+import html
+import re
+from timeit import repeat
+
+import numpy as np
+import matplotlib.pyplot as plt
+from matplotlib.patches import Arc, Circle, FancyArrowPatch, Rectangle
+from matplotlib.ticker import FuncFormatter
+from scipy.integrate import solve_ivp, quad, cumulative_trapezoid
+from scipy.optimize import brentq
+from IPython.display import HTML, display
+
+plt.rcParams.update({
+    'text.usetex': False, 'mathtext.fontset': 'cm',
+    'font.family': 'serif', 'font.serif': ['DejaVu Serif'],
+    'font.size': 22, 'axes.labelsize': 25, 'legend.fontsize': 18,
+    'xtick.labelsize': 19, 'ytick.labelsize': 19,
+    'axes.linewidth': 1.25, 'lines.linewidth': 3,
+    'xtick.direction': 'in', 'ytick.direction': 'in',
+    'xtick.major.size': 6, 'ytick.major.size': 6,
+    'axes.unicode_minus': True, 'figure.dpi': 135, 'savefig.dpi': 240,
+    'legend.frameon': False, 'legend.handlelength': 1.65,
+    'legend.borderaxespad': .38, 'legend.labelspacing': .32,
+    'axes.spines.top': False, 'axes.spines.right': False,
+})
+blue, red, green, grey, ink = '#206bac', '#bf3c2b', '#00836d', '#6b7280', '#20242a'
+pi = np.pi
+rad = np.rad2deg
+angle = r'$\varphi$'
+angle_axis = r'$\varphi$, рад'
+
+def _cell(value):
+    parts = re.split(r'\$([^$]+)\$', str(value))
+    return ''.join(f'<span class="math inline">\\({html.escape(p)}\\)</span>'
+                   if i % 2 else html.escape(p) for i, p in enumerate(parts))
+
+def md_table(head, rows):
+    th = ''.join(f'<th>{_cell(v)}</th>' for v in head)
+    trs = ''.join('<tr>'+''.join(f'<td>{_cell(v)}</td>' for v in row)+'</tr>'
+                  for row in rows)
+    display(HTML(f'<table><thead><tr>{th}</tr></thead><tbody>{trs}</tbody></table>'))
+
+def num(x, n=4):
+    return f'{x:.{n}f}'.replace('-', '−').replace('.', ',')
+
+def sci(x, n=2):
+    if x == 0:
+        return '0'
+    m, p = f'{x:.{n}e}'.split('e')
+    return '$'+m.replace('.', '{,}')+r'\cdot10^{'+str(int(p))+'}$'
+
+def panel(xlabel='', ylabel='', size=(8.1, 5.3)):
+    fig, ax = plt.subplots(figsize=size)
+    ax.set(xlabel=xlabel, ylabel=ylabel)
+    return fig, ax
+
+def axis0(ax):
+    ax.axhline(0, color=grey, lw=1.35, zorder=0)
+
+def arrow(ax, a, b, color=ink, style='-|>', lw=2, scale=19):
+    ax.add_patch(FancyArrowPatch(a, b, arrowstyle=style, mutation_scale=scale,
+                                color=color, lw=lw, shrinkA=0, shrinkB=0))
+
+def diagram(xlim, ylim, size=(8, 5.4)):
+    fig, ax = panel(size=size)
+    ax.set(aspect='equal', xlim=xlim, ylim=ylim)
+    ax.axis('off')
+    return fig, ax
+
+def point(q, length=1.):
+    return length*np.array([np.sin(q), -np.cos(q)])
+
+def trace_arc(ax, start, end, radius, col, lw=2.5):
+    q = np.linspace(start, end, 100)
+    x, y = point(q, radius)
+    ax.plot(x[:-4], y[:-4], lw=lw, color=col)
+    arrow(ax, (x[-5], y[-5]), (x[-1], y[-1]), col, lw=lw, scale=17)
+
+def half_axis(ax):
+    ax.set(xlim=(0, pi), xticks=[0, pi/4, pi/2, 3*pi/4, pi],
+           xticklabels=['0', r'$\pi/4$', r'$\pi/2$', r'$3\pi/4$', r'$\pi$'])
+
+def rms(z):
+    return np.sqrt(np.mean(np.asarray(z)**2))
+```
+
+## 1. Что видит камера
+
+Поворот стержня считаем положительным от нижней вертикали вправо.
+Время измеряем в единицах $t_0=\sqrt{\ell/g}$, где $\ell$ — длина
+стержня, $g$ — ускорение свободного падения. Величина $v_0$ равна
+$t_0$ умножить на размерную начальную угловую скорость. При $\ell=1$ м
+и $g=9{,}81$ м/с² одна единица времени равна примерно $0{,}319$ с.
+
+Ниже находится генератор записей. Чтобы провести эксперимент вслепую,
+эту ячейку достаточно выполнить. Независимую формулу для проверки получим,
+когда разберём механизм. Снимаем **развёрнутый** угол, так что при проходе
+через верх скачка на $2\pi$ нет. У реального датчика с диапазоном
+$[-\pi,\pi)$ сначала можно применить `np.unwrap`, если между кадрами
+угол меняется меньше чем на $\pi$ и шум не нарушает это условие.
+
+```{python}
+#| label: camera
+#| code-fold: true
+#| code-summary: "Генератор синтетических записей. Открыть после прогноза"
+def recording(v0, times, *, with_speed=False, tol=2e-13):
+    """Съёмка одного пуска от нижней точки. Время начинается с нуля."""
+    def dynamics(t, state):
+        q, v = state
+        return (v, -np.sin(q) - np.sin(2*q))
+
+    times = np.asarray(times)
+    sol = solve_ivp(dynamics, (0., float(times[-1])), [0., v0],
+                    t_eval=times, method='DOP853', rtol=tol, atol=tol/10)
+    if not sol.success:
+        raise RuntimeError(sol.message)
+    return sol.y if with_speed else sol.y[0]
+```
+
+При съёмке используем один шаг $h=0{,}04$. Отдельно генерируем калибровку А
+и только видимые 11 кадров контрольного броска. Продолжения пока нет
+в памяти. Из начальной скорости нового броска сеть не получает ни одного
+признака. Эту величину используем позднее при проверке по энергии.
+
+```{python}
+#| label: observations
+h, t_cut, t_end, t_cal = 0.04, 0.40, 4., 3.44
+v_a, v_b, v_test = 1.30, 2.60, 2.10
+
+def grid(end, step):
+    n = round(end/step)
+    assert np.isclose(n*step, end)
+    return step*np.arange(n+1)
+
+t = grid(t_end, h)
+tc = grid(t_cal, h)
+cut = round(t_cut/h)
+seen = recording(v_test, t[:cut+1])
+qa = recording(v_a, tc)
+limit_a = np.max(np.abs(qa))
+print(f'Кадров в А: {len(qa)}, последний видимый угол: {seen[-1]:.8f} рад.')
+print(f'Максимум |φ| в А: {limit_a:.6f} рад, это {rad(limit_a):.2f}°.')
+```
+
+```{python}
+#| label: fig-pendulum
+#| fig-cap: 'Ось скрыта под кожухом. Синим показан последний кадр.'
+fig, ax = diagram((-1.37, 1.64), (-1.35, 1.29), (7.9, 6.3))
+ax.add_patch(Circle((0, 0), 1, fill=False, lw=1.65, ls='--', ec=grey))
+ax.plot([0, 0], [1., -1.15], ls=':', color=grey, lw=1.7)
+for q in seen[:-1:2]:
+    ax.plot(*point(q), 'o', ms=9, color=blue, alpha=.30)
+end = point(seen[-1])
+ax.plot([0, end[0]], [0, end[1]], color=blue, lw=5)
+ax.add_patch(Circle(end, .086, color=blue, zorder=4))
+ax.add_patch(Circle((0, 0), .208, fc='#e6e9ed', ec=ink, lw=2.2, zorder=5))
+ax.text(0, 0, '?', fontsize=26, va='center', ha='center', zorder=6)
+trace_arc(ax, 0, seen[-1], .58, ink, 2)
+ax.text(.24, -.77, angle, fontsize=25)
+ax.text(.53, -.27, r'$\ell$', color=blue, fontsize=26)
+ax.text(.88, -.82, '$m$', color=blue, fontsize=24)
+ax.plot(0, 1, 'o', ms=10, mec=red, mfc='white', mew=2.4)
+ax.text(.12, 1.02, 'верх', va='center', color=red)
+ax.text(-.1, -1.12, 'старт', ha='right', color=blue, fontsize=20)
+arrow(ax, (-1.25, .48), (-1.25, -.30), ink, lw=2.8)
+ax.text(-1.35, .59, '$g$', fontsize=25)
+trace_arc(ax, seen[-1]+.06, 1.43, 1.10, blue, 2.6)
+plt.show()
+```
+
+```{python}
+#| label: fig-visible
+#| fig-cap: 'Из 101 кадра видны первые 11. Осталось восстановить 90.'
+def film_axes(final=4, maxphi=3.65, minphi=-.2):
+    fig, ax = panel('$t$', angle_axis)
+    ax.set(xlim=(0, final), ylim=(minphi, maxphi))
+    ax.axvspan(t_cut, final, fc=grey, alpha=.065)
+    ax.axvline(t_cut, color=grey, ls=':', lw=1.6)
+    if maxphi > pi:
+        ax.axhline(pi, color=ink, ls=':', lw=1.8)
+        ax.text(.10, pi+.08, r'верх, $\pi$', color=ink, fontsize=18, va='bottom')
+    ax.plot(t[:cut+1], seen, 'o-', color=blue, ms=5.8, lw=2, zorder=6)
+    return fig, ax
+
+fig, ax = film_axes()
+ax.text(2.2, 1.60, 'скрытые кадры', ha='center', color=grey, fontsize=21)
+ax.annotate(r'$t=0{,}40$', (t_cut, seen[-1]), (.74, .36), color=blue,
+            arrowprops=dict(arrowstyle='->', color=blue, lw=1.7))
+plt.show()
+```
+
+```{python}
+#| label: fig-calibration
+#| fig-cap: 'Пробный пуск А. Датчик измеряет угол через равные интервалы времени.'
+fig, ax = panel('$t$', angle_axis)
+axis0(ax)
+ax.plot(tc, qa, color=blue, lw=1.6)
+ax.scatter(tc, qa, s=22, color=blue)
+ax.set(xlim=(-.05, t_cal+.06), ylim=(-1, 1), yticks=[-0.8, 0, 0.8])
+ax.axhline(limit_a, ls=':', lw=1.6, color=grey)
+ax.axhline(-limit_a, ls=':', lw=1.6, color=grey)
+plt.show()
+```
+
+```{python}
+#| label: fig-time
+#| fig-cap: 'В один момент времени два пуска дают разные углы.'
+fig, ax = panel('$t$', angle_axis)
+ax.plot(tc[:cut+1], qa[:cut+1], 'o-', ms=7, color=blue, label='пуск А')
+ax.plot(t[:cut+1], seen, 's--', ms=7, color=ink, label='новый пуск')
+ax.set(xlim=(0., .45), ylim=(0, .9), xticks=[0, .1, .2, .3, .4])
+arrow(ax, (.40, qa[cut]+.03), (.40, seen[-1]-.03), red, '<->', 2, 15)
+ax.legend(loc='upper left')
+plt.show()
+```
+
+## 2. Три кадра дают одну оценку ускорения
+
+Сложение разложений Тейлора для $\varphi(t+h)$ и $\varphi(t-h)$
+убирает все нечётные степени $h$. Для гладкой записи получаем
+
+$$
+y_i=\frac{\varphi_{i+1}-2\varphi_i+\varphi_{i-1}}{h^2}
+=\varphi''(t_i)+\frac{h^2}{12}\varphi^{(4)}(t_i)+O(h^4).
+$$
+
+Вход и ответ относятся к **среднему** кадру. Окон с тремя кадрами
+на два меньше, чем измерений. Массивы слева и справа от `q[1:-1]`
+сдвинуты на один индекс.
+
+```{python}
+#| label: examples-code
+def examples(q, h):
+    x = q[1:-1]
+    y = (q[2:] - 2*q[1:-1] + q[:-2]) / h**2
+    return x, y
+
+xa, ya = examples(qa, h)
+```
+
+```{python}
+#| label: fig-three
+#| fig-cap: 'Угол ещё растёт, но за второй интервал прирост уже меньше.'
+fig, ax = panel('$t$', angle_axis, size=(8.2, 5.4))
+ii = np.array([9, 10, 11])
+tx, qx = tc[ii], qa[ii]
+for i in range(2):
+    ax.plot(tx[i:i+2], qx[i:i+2], color=blue)
+    ax.plot(tx[i:i+2], [qx[i]]*2, color=grey, ls=':', lw=1.7)
+    arrow(ax, (tx[i+1], qx[i]+.002), (tx[i+1], qx[i+1]-.002), red, '<->', 2, 16)
+    ax.text(tx[i+1]+.003, (qx[i]+qx[i+1])/2, num(qx[i+1]-qx[i], 4),
+            color=red, fontsize=19, va='center')
+ax.plot(tx, qx, 'o', color=blue, ms=10)
+ax.set(xlim=(.35,.476), ylim=(.426,.537), xticks=tx, yticks=qx,
+       yticklabels=[num(u, 4) for u in qx])
+plt.show()
+```
+
+```{python}
+#| label: fig-examples
+#| fig-cap: 'Каждая точка получена из трёх последовательных измерений.'
+fig, ax = panel(angle_axis, r'$y_i$')
+axis0(ax)
+ax.scatter(xa, ya, s=37, color=blue, alpha=.72)
+ax.plot(xa[9], ya[9], 'o', mec=red, mfc='white', mew=2.5, ms=11)
+ax.annotate('кадр 10', (xa[9], ya[9]), (-.30, -1.65), color=red, fontsize=18,
+            arrowprops=dict(arrowstyle='->', lw=1.5, color=red))
+ax.set(xlim=(-.95,.95), ylim=(-2.02,2.02))
+plt.show()
+```
+
+Вся информация о законе движения на этом этапе — 85 пар $(x_i,y_i)$.
+Пусть ускорение зависит только от угла. Эта гипотеза исключает трение,
+зависящее от скорости, и внешний момент, заданный как функция времени.
+Проверить её можно, сравнив оценки при движении через один угол в разные стороны.
+Совпадение в пределах ошибки ещё не доказывает гипотезу.
+
+## 3. Сеть с радиальными базисными функциями
+
+Точки на единичной окружности соответствуют положениям стержня.
+Между направлениями $\varphi$ и $c$ квадрат длины хорды равен
+
+$$
+d^2=(\sin\varphi-\sin c)^2+(\cos\varphi-\cos c)^2=2-2\cos(\varphi-c).
+$$
+
+Нейрон с центром $c$ выдаёт $G(\varphi-c)=\exp[-d^2/(2s^2)]$.
+Отклик равен единице в центре и мал вдали. Он периодичен по углу.
+Используем зеркальные центры с противоположными весами.
+Скрытый слой содержит 24 гауссовых нейрона. Их центры и ширины заданы,
+а у линейного выхода 12 независимых весов. Это сеть с радиальными
+базисными функциями (RBF). Её обучение здесь сводится к линейной задаче
+наименьших квадратов. Нелинейна сама зависимость от входного угла.
+
+```{python}
+#| label: fig-chord
+#| fig-cap: 'Два положения стержня задают хорду единичной окружности.'
+fig, ax = diagram((-1.35,1.35), (-1.30,1.30), (7.2,5.7))
+ax.add_patch(Circle((0,0), 1, fill=False, lw=2, ec=grey))
+ax.plot([0,0], [0,-1.13], color=grey, ls=':', lw=1.8)
+p1, p2 = point(.58), point(2.07)
+for p,col in [(p1,blue), (p2,green)]:
+    ax.plot([0,p[0]], [0,p[1]], color=col, lw=3)
+    ax.plot(*p, 'o', ms=12, color=col)
+ax.plot(*np.column_stack([p1,p2]), color=red, lw=3)
+ax.plot(0,0, 'o', ms=7, color=ink)
+ax.text(.63,-1.02,angle, color=blue, fontsize=28)
+ax.text(.98,.55,'$c$', color=green, fontsize=28)
+ax.text(.82,-.24,'$d$', color=red, fontsize=28)
+ax.text(-.72,.10,'$R=1$', color=grey, fontsize=22)
+trace_arc(ax,0,.58,.52,blue,2)
+plt.show()
+```
+
+```{python}
+#| label: basis-code
+M, s = 12, 0.24
+centers = (np.arange(M) + 0.5)*pi/M
+
+def G(delta):
+    return np.exp((np.cos(delta) - 1)/s**2)
+
+def features(q):
+    u = np.asarray(q)[..., None]
+    return G(u - centers) - G(u + centers)
+```
+
+У скаляра `features` даёт вектор из $M$ компонент. У массива из $N$ углов
+результат имеет форму $(N,M)$. Новая ось `None` нужна, чтобы NumPy
+вычел все центры из каждого угла. Отсчёт индекса в тексте идёт от 1,
+в программе от 0. Шаг центров $\pi/12\simeq0{,}262$ сопоставим с шириной
+$s=0{,}24$. Соседние отклики перекрываются.
+
+```{python}
+#| label: fig-bumps
+#| fig-cap: 'Три соседних нейрона. Максимум отклика приходится на центр.'
+u = np.linspace(-pi, pi, 1401)
+fig, ax = panel(angle_axis, r'$G(\varphi-c)$')
+for j, col in zip((2,3,4), (blue,green,grey)):
+    ax.plot(u, G(u-centers[j]), color=col)
+    ax.vlines(centers[j], 0, 1, colors=col, ls=':', lw=1.4)
+    ax.text(centers[j], 1.03, f'$c_{j+1}$', ha='center', color=col)
+ax.set(xlim=(0,1.9), ylim=(0,1.19), yticks=[0,.5,1.])
+plt.show()
+```
+
+```{python}
+#| label: fig-pair
+#| fig-cap: 'Пара с центрами $c_4$ и $-c_4$ меняет знак при отражении.'
+fig, ax = panel(angle_axis, r'$H_4(\varphi)$')
+axis0(ax)
+H4 = features(u)[:,3]
+ax.plot(u, H4, color=blue)
+ax.fill_between(u,0,H4,where=H4>0,color=blue,alpha=.12)
+ax.fill_between(u,0,H4,where=H4<0,color=blue,alpha=.12)
+ax.set(xlim=(-pi,pi), ylim=(-1.18,1.18), xticks=[-pi,-centers[3],0,centers[3],pi],
+       xticklabels=[r'$-\pi$',r'$-c_4$','0',r'$c_4$',r'$\pi$'])
+plt.show()
+```
+
+```{python}
+#| label: fig-network
+#| fig-cap: 'Каждый круг в среднем столбце объединяет два зеркальных нейрона.'
+fig, ax = diagram((-.8,7.4), (-2.32,2.52), (8.4,5.2))
+def node(x, y, label, col, r=.49):
+    ax.add_patch(Circle((x,y), r, ec=col, fc='white', lw=2.4, zorder=4))
+    ax.text(x,y,label,ha='center',va='center',color=col,fontsize=23,zorder=6)
+
+node(.15,0,angle,ink)
+node(6.32,0,r'$\sum$',green,.54)
+for j, y in [(1,1.63),(2,.39),(12,-1.60)]:
+    arrow(ax, (.58,.17*y), (2.55,y*.89), grey, lw=1.8, scale=16)
+    arrow(ax, (3.50,y*.90), (5.82,.18*y), green, lw=2.1, scale=16)
+    node(3.02, y, r'$H_{'+str(j)+'}$', blue)
+    ax.text(4.29,.70*y+.08,r'$w_{'+str(j)+'}$',color=green,fontsize=20,
+            bbox=dict(boxstyle='round,pad=.02',fc='white',ec='none'))
+ax.text(3.02,-.46,r'$\vdots$',ha='center',va='center',fontsize=26)
+ax.text(.14,.80,'угол',ha='center',fontsize=19)
+ax.text(6.32,.93,r'$\hat a(\varphi)$',ha='center',color=green,fontsize=25)
+plt.show()
+```
+
+## 4. Обучение
+
+Из строк $H_j(x_i)$ соберём матрицу $H$. Обозначим через $e=Hw-y$
+вектор невязок. Тогда
+
+$$
+L=\frac{1}{2N}\sum_i e_i^2,\qquad
+\frac{\partial L}{\partial w_j}=\frac1N\sum_i e_i H_j(x_i).
+$$
+
+Шаг градиентного спуска использует все примеры сразу. Веса обновляем
+одновременно. На старте $w=0$, так что первая поправка равна
+$\eta H^\mathsf{T} y/N$. Итерацию с номером 0 сохраняем до обучения.
+
+```{python}
+#| label: train-code
+def train(H, y, steps=500, eta=0.8):
+    w = np.zeros(H.shape[1])
+    history = [w.copy()]
+    for _ in range(steps):
+        error = H @ w - y
+        gradient = H.T @ error / len(y)
+        w -= eta * gradient
+        history.append(w.copy())
+    return np.array(history)
+```
+
+```{python}
+#| label: fit-a-code
+Ha = features(xa)
+path_a = train(Ha, ya)
+wa = path_a[-1]
+
+def model(w):
+    return lambda q: features(q) @ w
+
+a_a = model(wa)
+```
+
+Для этой небольшой сети можно проверить устойчивость спуска точно.
+Пусть $w_*$ — любой минимум, тогда $H^\mathsf{T}(Hw_*-y)=0$.
+Вычитаем это равенство из итерации. Вдоль собственного вектора
+$H^\mathsf{T}H/N$ с собственным значением $\lambda$ ошибка веса
+умножается на $1-\eta\lambda$. При $0<\eta<2/\lambda_{\max}$
+все компоненты с положительными $\lambda$ затухают. Нулевые остаются
+неизменными. Малые положительные значения означают медленное обучение.
+
+```{python}
+#| label: diagnostics
+def training_error(H, y, path):
+    return np.sqrt(np.mean((path @ H.T - y)**2, axis=1))
+
+def curvature(H):
+    return np.linalg.eigvalsh(H.T @ H / len(H))[-1]
+
+err_a = training_error(Ha, ya, path_a)
+print('λ_max, верхняя граница шага:', curvature(Ha), 2/curvature(Ha))
+print('Первые четыре веса после шага:', path_a[1,:4])
+print('Снимок 10, угол и оценка ускорения:', xa[9], ya[9])
+print('Третий признак, третье слагаемое градиента без 1/N:',
+      Ha[9,2], -ya[9]*Ha[9,2])
+print('Обучение до и после:', err_a[0], err_a[-1])
+```
+
+```{python}
+#| label: fig-descent
+#| fig-cap: 'Меняем только третий вес. Остальные временно равны нулю.'
+fig, ax = panel('$w_3$', '$L$')
+wgrid = np.linspace(-2.2, .5, 400)
+def slice_loss(w):
+    return np.mean((np.asarray(w)[...,None]*Ha[:,2]-ya)**2, axis=-1)/2
+
+wmin = Ha[:,2] @ ya / (Ha[:,2] @ Ha[:,2])
+wstep = path_a[1,2]
+ax.plot(wgrid, slice_loss(wgrid), color=blue)
+for w, col, label, shift in [(0, ink, 'старт', (-.06,.14)),
+                              (wstep, red, 'шаг', (0,.16)),
+                              (wmin, green, 'минимум', (0,-.17))]:
+    y = slice_loss(w)
+    ax.plot(w,y,'o',color=col,ms=10)
+    ax.text(w+shift[0],y+shift[1],label,color=col,ha='center',fontsize=18)
+arrow(ax, (-.05, slice_loss(0)-.02), (wstep+.05, slice_loss(wstep)+.08), red, lw=2)
+ax.set(xlim=(-2.23,.50), ylim=(-.23,1.7), yticks=[0,.5,1,1.5])
+plt.show()
+```
+
+```{python}
+#| label: fig-iterations
+#| fig-cap: 'При слишком большом шаге ошибка растёт уже на обучающих кадрах.'
+fig, ax = panel('Число шагов', r'$\sqrt{2L}$')
+for eta,col in [(.8,green),(1.85,red)]:
+    history = train(Ha,ya,steps=34,eta=eta)
+    ax.semilogy(training_error(Ha,ya,history),color=col,label=r'$\eta=$'+num(eta,2))
+ax.set(xlim=(0,34))
+ax.legend(loc='center right')
+plt.show()
+```
+
+Что дала одна строка матрицы после обучения? Вернёмся к кадру 10.
+В массиве `xa` он стоит на позиции 9, потому что нулевой кадр не стал
+серединой ни одной тройки. Сравним слагаемые с их суммой.
+
+```{python}
+#| label: components-table
+parts_a = Ha[9]*wa
+columns = [[j+1,num(Ha[9,j],4),num(wa[j],4),num(parts_a[j],4)] for j in range(4)]
+columns.append(['5–12','—','—',num(sum(parts_a[4:]),4)])
+columns.append(['Сумма','—','—',num(sum(parts_a),4)])
+md_table(['Пара $j$',r'$H_j(x_{10})$','$w_j$',r'$w_jH_j(x_{10})$'],columns)
+assert np.isclose(parts_a.sum(),a_a(xa[9]))
+```
+
+```{python}
+#| label: fig-learning
+#| fig-cap: 'Зелёная кривая получена после 500 шагов. Точки взяты из пуска А.'
+fig, ax = panel(angle_axis, 'Ускорение')
+x_zoom = np.linspace(-limit_a,limit_a,501)
+axis0(ax)
+ax.scatter(xa, ya, facecolors='white', edgecolors=blue, s=48, lw=1.6, zorder=4)
+ax.plot(x_zoom, model(path_a[1])(x_zoom), color=grey, ls='--', label='1 шаг')
+ax.plot(x_zoom, a_a(x_zoom), color=green, lw=3.3, label='500 шагов')
+ax.set(xlim=(-.88,.88), ylim=(-2.18,2.10))
+ax.legend(loc='lower left', fontsize=17)
+plt.show()
+```
+
+```{python}
+#| label: fig-support
+#| fig-cap: 'Для далёких центров все 85 откликов почти нулевые.'
+fig, ax = panel('Номер пары $j$', r'$\max_i |H_j(x_i)|$')
+ax.bar(np.arange(1,M+1),np.max(abs(Ha),axis=0),color=blue,width=.71)
+ax.set(yscale='log', ylim=(1e-13,5),xticks=[1,3,5,7,9,11,12],
+       yticks=[1,1e-3,1e-6,1e-9,1e-12])
+plt.show()
+```
+
+## 5. Продолжение записи
+
+Решим то же разностное уравнение относительно правого кадра.
+После старта в формулу подставляем собственные прогнозы. Функция
+`continue_film` возвращает ровно `count` **новых** углов.
+Она не принимает массив с правильными ответами.
+
+```{python}
+#| label: verlet-code
+def continue_film(a, last_two, h, count):
+    prev, now = last_two
+    future = np.empty(count)
+    for i in range(count):
+        new = 2*now - prev + h**2 * a(now)
+        future[i] = new
+        prev, now = now, new
+    return future
+```
+
+```{python}
+#| label: control
+future_t = t[cut+1:]
+n_future = len(future_t)
+low_prefix = recording(1.05, t[:cut+1])
+low_pred = continue_film(a_a, low_prefix[-2:], h, n_future)
+low_ref = recording(1.05, t)
+low_error = np.max(abs(low_pred-low_ref[cut+1:]))
+print('Независимый малый пуск. Максимум |φ| и ошибка:', max(abs(low_ref)), low_error)
+```
+
+```{python}
+#| label: fig-control
+#| fig-cap: 'Пробный пуск со скоростью 1,05 в обучение не входил.'
+fig, ax = panel('$t$', angle_axis)
+ax.axhspan(-limit_a,limit_a,fc=blue,alpha=.08)
+axis0(ax)
+ax.plot(t,low_ref,'--',lw=2.4,color=ink,label='запись')
+ax.plot(future_t[::3],low_pred[::3],'o',mec=green,mfc='white',mew=2,ms=7,label='прогноз')
+ax.plot(t[:cut+1],low_prefix,'o-',color=blue,ms=5)
+ax.axvline(t_cut,ls=':',color=grey,lw=1.5)
+ax.set(xlim=(0,4),ylim=(-1.12,1.14),yticks=[-.8,0,.8])
+ax.legend(loc='lower center',ncol=2,fontsize=17)
+plt.show()
+```
+
+```{python}
+#| label: prediction-a
+pred_a = continue_film(a_a, seen[-2:], h, n_future)
+print(f'Следующий угол: {pred_a[0]:.6f} рад')
+print(f'Первый кадр выше π: t = {future_t[pred_a >= pi][0]:.2f}')
+```
+
+```{python}
+#| label: fig-pred-a
+#| fig-cap: 'Красным показано продолжение по калибровке А. Исход ещё скрыт.'
+fig,ax = film_axes(maxphi=5.1)
+ax.axhspan(0,limit_a,fc=blue,alpha=.09)
+ax.plot(t[cut:],np.r_[seen[-1],pred_a],color=red)
+k_cross = np.argmax(pred_a>=pi)
+ax.plot(future_t[k_cross],pred_a[k_cross],'o',color=red,ms=10)
+ax.text(2.78,1.35,'прогноз А',color=red,ha='center',fontsize=20)
+ax.text(2.55,.29,'углы из А',color=blue,ha='center',fontsize=18)
+plt.show()
+```
+
+```{python}
+#| label: longer-table
+long_path = train(Ha,ya,steps=5000)
+more_rows = []
+for k in (50,500,5000):
+    w = long_path[k]
+    q_new = continue_film(model(w),seen[-2:],h,n_future)
+    more_rows.append([k,sci(rms(Ha@w-ya)),num(q_new[-1],3),
+                      'да' if max(q_new)>=pi else 'нет'])
+md_table(['Шагов','Ошибка на А',r'$\hat\varphi(4)$','Прошёл верх?'], more_rows)
+```
+
+**Можно ли однозначно определить продолжение?** Выберем две положительные
+границы $l=0{,}90$, $r=1{,}90$ за пределами всех измеренных в А углов.
+Внутри этого интервала добавим к ускорению $-2\sin^2[\pi(\varphi-l)/(r-l)]$,
+а снаружи ничего не изменим. Продолжим добавку нечётно и периодически.
+Обе модели буквально совпадают на А и на видимых кадрах контрольного пуска.
+Вторую кривую мы построили как контрпример. Это не результат второго обучения.
+
+```{python}
+#| label: nonuniqueness
+def other_law(q):
+    z = (np.asarray(q)+pi)%(2*pi)-pi
+    b = np.clip((abs(z)-.90)/(1.90-.90), 0., 1.)
+    return a_a(q) - 2*np.sign(z)*np.sin(pi*b)**2
+
+alt_pred = continue_film(other_law,seen[-2:],h,n_future)
+print('Максимальный угол с добавкой:', max(alt_pred))
+assert np.allclose(other_law(xa),a_a(xa)) and max(alt_pred)<pi
+```
+
+```{python}
+#| label: fig-alternative
+#| fig-cap: 'Два закона совпадают при всех углах калибровки А.'
+half = np.linspace(0,pi,2001)
+fig,ax = panel(angle_axis, 'Ускорение')
+axis0(ax)
+ax.axvspan(0,limit_a,color=blue,alpha=.09)
+ax.plot(half,a_a(half),color=red,label='сеть А')
+ax.plot(half,other_law(half),color=ink,ls='--',label='с добавкой')
+ax.scatter(xa[xa>=0],ya[xa>=0],s=22,color=blue,zorder=4)
+half_axis(ax)
+ax.set(ylim=(-2.85,.30))
+ax.legend(loc='lower right',fontsize=17)
+plt.show()
+```
+
+## 6. Сменим калибровку
+
+Снимем один оборот, по-прежнему в 87 кадрах. Учим заново с нулевых
+весов. Сеть и число итераций те же. Калибровки А и Б не склеиваем.
+Углы в `qb` проходят через $\pi$ без скачка.
+
+```{python}
+#| label: fit-b-code
+qb = recording(v_b, tc)
+xb, yb = examples(qb, h)
+Hb = features(xb)
+path_b = train(Hb, yb)
+wb = path_b[-1]
+a_b = model(wb)
+pred_b = continue_film(a_b, seen[-2:], h, n_future)
+```
+
+```{python}
+#| label: fig-new-data
+#| fig-cap: 'За то же время в пуске Б стержень сделал один оборот.'
+fig,ax = panel('$t$', angle_axis)
+ax.axhline(pi,ls=':',color=grey,lw=1.5)
+ax.axhline(2*pi,ls=':',color=grey,lw=1.5)
+ax.plot(tc,qa,'o-',color=blue,ms=4.5,lw=1.5,label='А, качание')
+ax.plot(tc,qb,'o-',color=green,ms=4.5,lw=1.5,label='Б, оборот')
+ax.set(xlim=(0,3.54),ylim=(-1.17,6.85),yticks=[0,pi,2*pi],
+       yticklabels=['0',r'$\pi$',r'$2\pi$'])
+ax.legend(loc='upper left',bbox_to_anchor=(0.,.87),fontsize=18)
+plt.show()
+```
+
+```{python}
+#| label: fig-new-law
+#| fig-cap: 'Показана правая половина окружности. Точки получены из записи Б.'
+fig,ax = panel(angle_axis,'Ускорение')
+axis0(ax)
+ax.axvspan(0,limit_a,color=blue,alpha=.08)
+ax.plot(half,a_a(half),color=red,ls='--',label='сеть А')
+ax.plot(half,a_b(half),color=green,label='сеть Б')
+ax.scatter(xb[xb<pi],yb[xb<pi],s=41,edgecolors=blue,facecolors='white',lw=1.5,zorder=4)
+half_axis(ax)
+ax.set(ylim=(-2.02,.64))
+ax.legend(loc='lower right',fontsize=18)
+plt.show()
+```
+
+```{python}
+#| label: fig-both-pred
+#| fig-cap: 'Два прогноза по одним и тем же последним кадрам.'
+fig,ax = film_axes(maxphi=5.1)
+for pred,col,lab in [(pred_a,red,'А'), (pred_b,green,'Б')]:
+    ax.plot(t[cut:],np.r_[seen[-1],pred],color=col)
+    ax.text(3.75,pred[-1]+(.05 if col==red else -.40),lab,color=col,fontsize=22)
+imax = np.argmax(pred_b)
+ax.plot(future_t[imax],pred_b[imax],'o',ms=10,color=green)
+ax.text(2.28,1.46,num(rad(pred_b[imax]),1)+'°',ha='center',color=green,fontsize=19)
+plt.show()
+```
+
+**Пауза перед проверкой.** Какое продолжение правдоподобнее и почему?
+В следующей ячейке впервые запрашиваем продолжение броска со скоростью $2{,}10$.
+Обе последовательности предсказаний уже вычислены. Никаких весов по ним
+теперь не подбираем.
+
+```{python}
+#| label: reveal-film
+ref, speed = recording(v_test,t,with_speed=True)
+actual = ref[cut+1:]
+assert np.allclose(ref[:cut+1], seen, rtol=0, atol=1e-11)
+err_b = training_error(Hb,yb,path_b)
+print('Первый скрытый кадр:',actual[0], 'последний:', actual[-1])
+print('Скорость Б, конечный угол Б, λ_max:', v_b,qb[-1],curvature(Hb))
+print('СКО на Б:',err_b[-1])
+print('Разность ускорений при φ=1,5:',a_a(1.5),a_b(1.5))
+print('Ошибка первого кадра и максимальная ошибка:')
+for pred in (pred_a,pred_b):
+    print(abs(pred[0]-actual[0]), np.max(abs(pred-actual)))
+```
+
+```{python}
+#| label: fig-reveal
+#| fig-cap: 'Чёрный пунктир — открытая запись. Зелёная линия — прогноз Б.'
+fig, ax = film_axes(maxphi=5.1)
+ax.plot(future_t,pred_a,color=red,lw=2.5)
+ax.plot(future_t,pred_b,color=green,lw=5,alpha=.82)
+ax.plot(t[cut:],ref[cut:],'--',color=ink,lw=2.4)
+ax.text(3.42,4.52,'А',color=red,fontsize=22)
+ax.text(2.22,1.28,'Б',color=green,fontsize=22)
+ax.plot(t[np.argmax(ref)],max(ref),'o',mfc='white',mec=ink,mew=2.1,ms=9,zorder=5)
+plt.show()
+```
+
+Можно посмотреть три движения синхронно. Визуализация читает готовые
+углы из расчёта. Номер кадра совпадает с индексом массива, а ползунок
+переставляет все три стержня в один и тот же момент. Для показа на экране
+время замедлено. В статическом выводе останется кадр около разворота.
+
+```{python}
+#| label: film-player
+#| code-fold: true
+#| code-summary: "Покадровое сравнение в HTML"
+import json
+
+def pendulum_player(times, data, frame):
+    # Один и тот же масштаб во всех трёх панелях.
+    angles = np.rad2deg(np.stack(data,axis=1))
+    titles = [('Прогноз А',red),('Прогноз Б',green),('Запись',ink)]
+    circles = []
+    for j,(title,color) in enumerate(titles):
+        x = 170+340*j
+        deg = angles[frame,j]
+        circles.append(f'''
+<g transform="translate({x} 160)">
+  <text y="-134" fill="{color}" font-weight="600">{title}</text>
+  <circle r="106" fill="none" stroke="#acb6c0" stroke-dasharray="4 5" stroke-width="2"/>
+  <line y1="-112" y2="112" stroke="#c7cdd2" stroke-width="1.8"/>
+  <path d="M-7,-106 H7 M-7,106 H7" stroke="#828d9a" stroke-width="2.4"/>
+  <g class="rod" transform="rotate({-deg:.6f})">
+    <line y2="106" stroke="{color}" stroke-width="5.5"/>
+    <circle cy="106" r="11.5" fill="{color}"/>
+  </g>
+  <circle r="6.5" stroke="{color}" stroke-width="3" fill="white"/>
+  <text class="readout" y="146" fill="{color}">{num(deg,2)}°</text>
+</g>''')
+    button = ('font:inherit; border:1.5px solid #206bac; border-radius:6px; '
+              'color:#175b94; background:white; padding:6px 14px; cursor:pointer')
+    markup = f'''
+<div id="pendulum-replay" style="width:100%;margin:0 auto;font-size:23px">
+<svg viewBox="0 0 1020 318" style="width:100%;display:block;max-height:328px"
+     role="img" aria-label="Три маятника в один момент времени"
+     font-family="DejaVu Sans,sans-serif" font-size="25" text-anchor="middle">
+{''.join(circles)}
+</svg>
+<div style="display:flex;align-items:center;gap:16px;margin:12px 6px 4px;line-height:1.3">
+<button class="play" type="button" style="{button};min-width:120px">Пуск</button>
+<button class="start" type="button" style="{button}">Сначала</button>
+<input type="range" min="0" max="{len(times)-1}" value="{frame}" step="1"
+ style="min-width:100px;flex:1;accent-color:#206bac;cursor:pointer" aria-label="Номер кадра">
+<output style="min-width:252px;color:#20242a;font-variant-numeric:tabular-nums">Кадр {frame} · t = {num(times[frame],2)}</output>
+</div></div>'''
+    script = r'''
+<script>
+(function(){
+  const root = document.getElementById("pendulum-replay");
+  if (!root || root.dataset.ready) return;
+  root.dataset.ready = "1";
+  const q = ANGLES, t = TIMES;
+  const rods = root.querySelectorAll(".rod"), labels = root.querySelectorAll(".readout");
+  const slider = root.querySelector("input"), play = root.querySelector(".play");
+  let timer = null;
+  const fmt = x => x.toFixed(2).replace(".", ",");
+  function draw(i) {
+    slider.value = String(i);
+    rods.forEach((g,j) => {
+      g.setAttribute("transform", "rotate(" + (-q[i][j]) + ")");
+      labels[j].textContent = fmt(q[i][j]) + "°";
+    });
+    root.querySelector("output").textContent = "Кадр " + i + " · t = " + fmt(t[i]);
+  }
+  function stop(){
+    clearInterval(timer); timer = null; play.textContent = "Пуск";
+  }
+  play.addEventListener("click", () => {
+    if (timer !== null) { stop(); return; }
+    if (+slider.value >= q.length-1) draw(0);
+    play.textContent = "Пауза";
+    timer = setInterval(() => {
+      if (!root.isConnected || +slider.value >= q.length-1) { stop(); return; }
+      draw(+slider.value+1);
+      if (+slider.value >= q.length-1) stop();
+    }, 80);
+  });
+  root.querySelector(".start").addEventListener("click", () => { stop(); draw(0); });
+  slider.addEventListener("input", () => { stop(); draw(+slider.value); });
+  root.addEventListener("keydown", event => event.stopPropagation());
+  draw(+slider.value);
+})();
+</script>'''
+    script = script.replace('ANGLES',json.dumps(angles.round(7).tolist()))
+    script = script.replace('TIMES',json.dumps(times.round(8).tolist()))
+    display(HTML(markup+script))
+
+films = [np.r_[seen,pred_a],np.r_[seen,pred_b],ref]
+pendulum_player(t,films,int(np.argmax(ref)))
+```
+
+```{python}
+#| label: forecast-table
+def scores(q):
+    return [sci(abs(q[0]-actual[0])), num(max(q),4),
+            num(q[-1],4),num(max(abs(q-actual)),4)]
+
+md_table(['Пуск для обучения','Ошибка 1-го кадра',r'$\max\varphi$',
+          r'$\varphi(4)$','Макс. ошибка'],
+         [['А']+scores(pred_a),['Б']+scores(pred_b),
+          ['Запись','—',num(max(actual),4),num(actual[-1],4),'—']])
+```
+
+```{python}
+#| label: fig-error
+#| fig-cap: 'Ошибки угла на 90 скрытых кадрах. По вертикали логарифмическая шкала.'
+fig,ax = panel('$t$',r'$|\hat\varphi-\varphi|$, рад')
+for pred,c,lab in [(pred_a,red,'А'),(pred_b,green,'Б')]:
+    ax.semilogy(future_t,abs(pred-actual),color=c,label=lab)
+ax.set(xlim=(t_cut,4))
+ax.legend(loc='lower right')
+plt.show()
+```
+
+## 7. Что скрывалось под кожухом
+
+Восстановим потенциальную энергию **до** раскрытия устройства.
+В наших единицах $dU/d\varphi=-a(\varphi)$. При $U(0)=0$
+барьер равен наибольшему значению $U$ на пути от 0 до $\pi$.
+Для произвольной модели сначала смотрим на весь профиль. Для сети Б
+уточняем единственный внутренний максимум по смене знака ускорения.
+
+```{python}
+#| label: barrier-code
+def potential(a, q):
+    return cumulative_trapezoid(-a(q), q, initial=0.)
+
+Ua = potential(a_a, half)
+Ub = potential(a_b, half)
+energy0 = v_test**2 / 2
+```
+
+```{python}
+#| label: fitted-barrier
+def learned_barrier(a):
+    i = np.argmax(potential(a,half))
+    if i == 0 or i == len(half)-1:
+        q_peak = half[i]
+    else:
+        q_peak = brentq(a,half[i-1],half[i+1])
+    U_peak = quad(lambda x: -a(x),0,q_peak,epsabs=1e-12)[0]
+    return q_peak,U_peak,np.sqrt(2*U_peak)
+
+q_peak_b, U_peak_b, critical_b = learned_barrier(a_b)
+print('Оценки высоты барьера по сетке:', max(Ua), max(Ub))
+print('Положение и высота максимума Б, порог:',q_peak_b,U_peak_b,critical_b)
+print('Верхняя точка Б, начальная энергия:',Ub[-1],energy0)
+```
+
+```{python}
+#| label: fig-energy-fit
+#| fig-cap: 'Пунктир по горизонтали показывает энергию броска.'
+fig, ax = panel(angle_axis, '$U$')
+half_axis(ax)
+ax.plot(half,Ua,color=red,ls='--',label='А')
+ax.plot(half,Ub,color=green,label='Б')
+ax.axhline(energy0,ls=':',lw=2.3,color=ink)
+ax.text(.15,energy0+.09,r'$E_0=2{,}205$',color=ink,fontsize=19)
+ax.plot(q_peak_b,U_peak_b,'o',color=green,ms=10)
+ax.set(ylim=(-.06,2.60))
+ax.legend(loc='lower right')
+plt.show()
+```
+
+Под кожухом на расстоянии $r$ от оси есть штифт. Он свободно скользит
+по вертикальной прорези лёгкой рамки. Рамка может смещаться только
+по горизонтали. Идеальная пружина жёсткости $k$ растягивается
+или сжимается на $x=r\sin\varphi$ относительно положения при $\varphi=0$.
+Массы стержня, штифта, рамки и пружины считаем пренебрежимо малыми.
+Сила пружины горизонтальна. Мощность, передаваемая через её связь
+со штифтом, равна $-kx\,dx/dT$, где $T$ — размерное время.
+
+```{python}
+#| label: fig-spring
+#| fig-cap: 'Штифт движется вдоль прорези. Рамка двигается по горизонтали.'
+fig,ax = diagram((-2.33,2.16),(-1.88,1.62),(8.2,6.1))
+q_demo = .86
+pin = point(q_demo,1.)
+mass = point(q_demo,2.)
+ax.plot([0,0],[1.54,-1.69],color=grey,ls=':',lw=1.6)
+ax.plot([0,mass[0]],[0,mass[1]],color=blue,lw=5)
+ax.add_patch(Circle(mass,.11,color=blue,zorder=6))
+ax.add_patch(Circle((0,0),.075,color=ink,zorder=6))
+ax.text(-.14,.12,'$O$',ha='right',fontsize=23)
+x_pin, y_pin = pin
+ax.add_patch(Rectangle((x_pin-.085,-1.16),.17,2.32,
+                       ec=green,fc='#e4f4ef',lw=2.5,zorder=4))
+ax.add_patch(Circle(pin,.068,fc=blue,ec='white',lw=1.2,zorder=7))
+ax.plot([-1.94,-1.94],[-1.40,.1],color=ink,lw=4)
+for yy in np.arange(-1.35,.2,.17):
+    ax.plot([-2.07,-1.94],[yy-.1,yy],color=grey,lw=1.4)
+xs = np.linspace(-1.74,x_pin-.30,20)
+ys = y_pin + .094*np.r_[0,np.tile([1,-1],9),0]
+ax.plot(np.r_[-1.94,xs,x_pin-.085],np.r_[y_pin,ys,y_pin],color=red,lw=2.3)
+ax.text(-1.32,-.37,'$k$',color=red,fontsize=25)
+ax.plot([x_pin,x_pin],[1.16,1.43],ls=':',color=grey,lw=1.5)
+arrow(ax,(0,1.32),(x_pin,1.32),green,'<->',2,16)
+ax.text(x_pin/2,1.42,'$x$',color=green,ha='center',fontsize=23)
+ax.text(.38,-.16,'$r$',color=blue,fontsize=23)
+ax.text(1.70,-1.39,'$m$',color=blue,fontsize=23)
+ax.annotate('штифт',pin,(1.10,-.15),color=blue,fontsize=18,
+            arrowprops=dict(arrowstyle='->',color=blue,lw=1.6),zorder=8)
+ax.annotate('рамка',(x_pin+.08,.79),(1.2,.92),color=green,fontsize=18,
+            arrowprops=dict(arrowstyle='->',color=green,lw=1.6))
+ax.add_patch(Circle((0,0),1.,ec=grey,lw=1.4,ls=':',fill=False,zorder=0))
+arrow(ax,(-.11,-1.03),(-1.24,-1.03),red,lw=2.1)
+ax.text(-1.07,-1.34,'$-kx$',color=red,fontsize=21)
+plt.show()
+```
+
+Полная энергия в единицах $mg\ell$ равна
+
+$$
+E=\frac12\left(\frac{d\varphi}{dt}\right)^2+U(\varphi),\qquad
+U=1-\cos\varphi+\frac{\kappa}{2}\sin^2\varphi,\qquad
+\kappa=\frac{kr^2}{mg\ell}=2.
+$$
+
+Действительно, угловой момент инерции равен $m\ell^2$. Делим
+$m\ell^2(d\varphi/dT)^2/2$ на $mg\ell$ и учитываем $T=t_0t$.
+Из уравнения моментов следует $a=-dU/d\varphi$. Для $\kappa=2$
+получаем $a=-\sin\varphi-\sin(2\varphi)$, как в генераторе.
+Вторая производная $U$ в верхней точке равна $\kappa-1=1>0$.
+Поэтому идеальный маятник вблизи перевёрнутого положения совершает
+малые колебания. Для обычного маятника без пружины это положение неустойчиво.
+
+```{python}
+#| label: true-physics
+kappa = 2.
+def exact_a(q):
+    return -np.sin(q)*(1+kappa*np.cos(q))
+
+def U(q):
+    return 1-np.cos(q)+kappa*np.sin(q)**2/2
+
+q_peak = np.arccos(-1/kappa)
+barrier = U(q_peak)
+critical = np.sqrt(2*barrier)
+q_turn = np.arccos(-.5+np.sqrt(barrier-energy0))
+print('Барьер и порог:',barrier,critical)
+print('Угол разворота:',q_turn,rad(q_turn))
+print('Разница прогноза Б с непрерывным максимумом, градусы:',rad(max(pred_b)-q_turn))
+```
+
+```{python}
+#| label: fig-force-check
+#| fig-cap: 'За пределами малого качания ускорение меняет знак.'
+fig,ax = panel(angle_axis,'Ускорение')
+axis0(ax)
+half_axis(ax)
+ax.axvspan(0,limit_a,color=blue,alpha=.09)
+ax.plot(half,a_a(half),color=red,lw=2.5,label='А')
+ax.plot(half,a_b(half),color=green,lw=5.1,label='Б')
+ax.plot(half,exact_a(half),color=ink,ls='--',lw=2.3,label='точно')
+ax.plot(q_peak,0,'o',color=ink,ms=8)
+ax.set(ylim=(-2.2,.65))
+ax.legend(loc='lower right',fontsize=17)
+plt.show()
+```
+
+```{python}
+#| label: fig-parts
+#| fig-cap: 'Пружина сильнее всего растянута, когда стержень горизонтален.'
+fig,ax = panel(angle_axis,'Энергия')
+half_axis(ax)
+ax.plot(half,1-np.cos(half),color=blue,ls='--',label='тяжесть')
+ax.plot(half,np.sin(half)**2,color=red,ls='-.',label='пружина')
+ax.plot(half,U(half),color=ink,label='сумма')
+ax.plot(q_peak,barrier,'o',ms=10,color=ink)
+ax.set(ylim=(-.04,2.61))
+ax.legend(loc='upper left',fontsize=17)
+plt.show()
+```
+
+```{python}
+#| label: fig-turn
+#| fig-cap: 'До верхней точки путь преграждает интервал с $U>E_0$.'
+q_far = np.arccos(-.5-np.sqrt(barrier-energy0))
+fig,ax = panel(angle_axis,'Энергия')
+z = np.linspace(1.35,pi,601)
+ax.plot(z,U(z),color=ink,label='$U$')
+ax.axhline(energy0,color=blue,lw=2.3,ls='--')
+ax.fill_between(z,energy0,U(z),where=U(z)>energy0,color=red,alpha=.26)
+ax.plot([q_turn,q_far],[energy0]*2,'o',color=red,ms=9)
+ax.plot(q_peak,barrier,'o',color=ink,ms=9)
+ax.annotate('разворот',(q_turn,energy0),(1.72,2.04),color=red,fontsize=18,
+            arrowprops=dict(arrowstyle='->',color=red,lw=1.8))
+ax.text(2.62,energy0+.014,'$E_0$',color=blue,fontsize=21)
+ax.text(2.38,2.10,'$U$',color=ink,fontsize=22)
+ax.set(xlim=(1.35,pi+.035),ylim=(1.89,2.31),
+       xticks=[pi/2,q_peak,pi],xticklabels=[r'$\pi/2$',r'$2\pi/3$',r'$\pi$'],
+       yticks=[1.9,2,2.1,2.2,2.25])
+plt.show()
+```
+
+При $\kappa=2$ имеем $U=9/4-(\cos\varphi+1/2)^2$. Первое решение
+$E_0=U$ на подъёме соответствует большему косинусу.
+Время до него вычислим по независимой квадратуре.
+При $q=q_{\rm turn}-z^2$ обращение скорости в нуль на конце интеграла
+компенсируется якобианом $2z$. Для устойчивости используем разность
+косинусов в виде произведения синусов.
+
+```{python}
+#| label: turn-time
+def integrand(z):
+    # E₀ − U(q) = (cos q − cos q_turn)(cos q + cos q_turn + 1)
+    if z == 0:
+        return np.sqrt(2/(-exact_a(q_turn)))
+    q = q_turn-z*z
+    dc = 2*np.sin(q_turn-z*z/2)*np.sin(z*z/2)
+    return 2*z/np.sqrt(2*dc*(np.cos(q)+np.cos(q_turn)+1))
+
+t_turn = quad(integrand,0,np.sqrt(q_turn),epsabs=2e-13,epsrel=2e-13)[0]
+print(f'Разворот при t = {t_turn:.9f}, для ℓ = 1 м это {t_turn/np.sqrt(9.81):.4f} с.')
+```
+
+```{python}
+#| label: fig-stopped
+#| fig-cap: 'Синим показан разворот, красным — барьер.'
+fig,ax = diagram((-1.75,2.0),(-1.31,1.36),(8.35,5.35))
+ax.add_patch(Circle((0,0),1,fill=False,ec=grey,ls=':',lw=2))
+ax.plot([0,0],[-1.12,1.14],ls=':',color=grey,lw=1.7)
+for q,col,ls in [(q_peak,red,'--'),(q_turn,blue,'-')]:
+    p=point(q)
+    ax.plot([0,p[0]],[0,p[1]],color=col,lw=3,ls=ls)
+    ax.plot(*p,'o',color=col,ms=12)
+ax.plot(0,0,'o',ms=10,color=ink)
+trace_arc(ax,0,q_turn,.68,blue)
+trace_arc(ax, q_turn-.04, .94,1.12, blue)
+ax.text(1.18,.15,num(rad(q_turn),1)+'°',color=blue,fontsize=20)
+ax.text(.96,.61,num(rad(q_peak),0)+'°',color=red,fontsize=20)
+ax.text(-.12,1.03,'верх',ha='right',fontsize=19)
+ax.text(-.20,-1.18,'старт',ha='right',fontsize=19)
+plt.show()
+```
+
+## 8. С чем сравнить сеть
+
+В первом сравнении оставим прежнюю информацию. Приведём все углы к
+$[0,\pi]$ с помощью $p=\arccos(\cos\varphi)$ и запомним знак
+$\sin\varphi$. Для нечётного периодического закона
+$a(\varphi)=\operatorname{sgn}(\sin\varphi)\,a(p)$. Добавим нули на
+концах интервала, отсортируем узлы и соединим соседние значения отрезками.
+Эти же симметрии заложены в сеть.
+
+```{python}
+#| label: linear-law
+def linear_model(q, h):
+    x, y = examples(q, h)
+    p = np.arccos(np.cos(x))
+    order = np.argsort(p)
+    nodes = np.r_[0., p[order], pi]
+    values = np.r_[0., (y*np.sign(np.sin(x)))[order], 0.]
+    def interpolate(z):
+        u = np.arccos(np.cos(z))
+        return np.sign(np.sin(z))*np.interp(u, nodes, values)
+    return interpolate
+```
+
+Второе сравнение даёт преимущество классической модели. Известно
+устройство, неизвестна только жёсткость. Если $b_i=-\sin x_i\cos x_i$,
+то $y_i+\sin x_i\simeq \kappa b_i$. Приравниваем нулю производную
+суммы квадратов по $\kappa$ и получаем один коэффициент.
+
+```{python}
+#| label: spring-code
+def fit_spring(q, h):
+    x, y = examples(q, h)
+    b = -np.sin(x)*np.cos(x)
+    return (b @ (y + np.sin(x))) / (b @ b)
+
+k_fit = fit_spring(qb, h)
+print(f"κ = {k_fit:.6f}")
+```
+
+```{python}
+#| label: competing-models
+def spring_model(q, h):
+    k = fit_spring(q, h)
+    return lambda x: -np.sin(x)*(1+k*np.cos(x))
+
+def neural_model(q, h):
+    x, y = examples(q, h)
+    return model(train(features(x),y)[-1])
+
+def errors(a, prefix, truth, h):
+    pred = continue_film(a,prefix[-2:],h,len(truth))
+    return max(abs(a(half)-exact_a(half))),max(abs(pred-truth)),max(pred)
+
+methods = ['Интерполяция', 'Сеть Б', 'Подбор κ', 'Точный закон']
+builders = [linear_model,neural_model,spring_model]
+laws = [linear_model(qb,h),a_b,spring_model(qb,h),exact_a]
+results = np.array([errors(a,seen,actual,h) for a in laws])
+last_fit = continue_film(laws[2],seen[-2:],h,n_future)[-1]
+last_exact = continue_film(laws[3],seen[-2:],h,n_future)[-1]
+print('Последний кадр. Замена закона, метод, сумма:',
+      last_fit-last_exact, last_exact-actual[-1], last_fit-actual[-1])
+```
+
+```{python}
+#| label: baseline-table
+md_table(['Ускорение',r'$\max|\Delta a|$',r'$\max|\Delta\varphi|$',
+          'Макс. угол'],
+         [[name,sci(ea),sci(eq),num(rad(qm),2)+'°']
+          for name,(ea,eq,qm) in zip(methods,results)])
+```
+
+Ошибка ускорения — максимум на 2001 угле из $[0,\pi]$. Ошибка
+траектории — максимум на 90 скрытых кадрах. У всех методов один
+и тот же интегратор Верле и одна и та же пара стартовых кадров.
+В четвёртой строке аппроксимации ускорения нет, но остаётся ошибка
+интегрирования. Случайная компенсация двух ошибок может сделать результат
+с приближённой силой на одной сетке точнее, чем с точной.
+
+Цена одного градиентного шага — два умножения матрицы на вектор,
+примерно $2NM$ произведений. В истории храним все веса для демонстрации,
+для прогноза нужна только последняя строка. Время подготовки закона
+измеряем отдельно от времени расчёта 90 кадров. Приведена медиана
+пяти серий в микросекундах на один вызов. На другом компьютере
+показания изменятся. Повторно готовить модель перед каждым броском не нужно.
+
+```{python}
+#| label: cost-table
+def microseconds(fun, runs):
+    fun()
+    return np.median(repeat(fun,number=runs,repeat=5))*1.e6/runs
+
+cost_rows = []
+for i,(name,law) in enumerate(zip(methods,laws)):
+    setup_time = microseconds(lambda: builders[i](qb,h),5) if i<3 else 0.
+    roll_time = microseconds(lambda: continue_film(law,seen[-2:],h,n_future),20)
+    cost_rows.append([name,num(setup_time,1) if i<3 else '—',num(roll_time,1)])
+md_table(['Ускорение','Подготовка, мкс','90 кадров, мкс'],cost_rows)
+```
+
+## 9. Уменьшение шага и шум датчика
+
+Чтобы разделить ошибки, повторим при каждом шаге весь опыт. Сохраняем
+физическую длительность калибровки и прогноза. У каждой сетки свои
+последние два кадра. Для оценки вклада модели дополнительно сравним
+два дискретных прогноза на одной и той же сетке.
+
+```{python}
+#| label: refinement
+def refine(step):
+    cal = recording(v_b,grid(t_cal,step))
+    net = neural_model(cal,step)
+    times = grid(t_end,step)
+    ref_h = recording(v_test,times)
+    j = round(t_cut/step)
+    target = ref_h[j+1:]
+    start = ref_h[j-1:j+1]
+    pred_exact = continue_film(exact_a,start,step,len(target))
+    pred_net = continue_film(net,start,step,len(target))
+    pred_fit = continue_film(spring_model(cal,step),start,step,len(target))
+    return (step, len(cal), max(abs(net(half)-exact_a(half))),
+            max(abs(pred_exact-target)),max(abs(pred_net-target)),
+            max(abs(pred_fit-target)),max(abs(pred_net-pred_exact)))
+
+conv = np.array([refine(d) for d in (.08,.04,.02,.01)])
+print('Разность двух дискретных прогнозов:',conv[:,-1])
+```
+
+```{python}
+#| label: convergence-table
+md_table(['$h$','Кадров Б','Ошибка $a$ сети','Закон','Сеть','Подбор κ'],
+         [[num(d,2),int(n),sci(ea,1),sci(et,1),sci(en,1),sci(ek,1)]
+          for d,n,ea,et,en,ek,_ in conv])
+```
+
+```{python}
+#| label: fig-convergence
+#| fig-cap: 'Обучение повторяется при каждом шаге. Длительность записей фиксирована.'
+fig,ax = panel('$h$',r'$\max|\Delta\varphi|$, рад')
+ds = conv[:,0]
+ax.loglog(ds,conv[:,4],'o-',color=green,label='сеть Б',ms=9)
+ax.loglog(ds,conv[:,3],'s-',color=ink,label='точный закон',ms=8)
+ax.loglog(ds,4*ds**2,'--',color=grey,lw=2,label=r'$\propto h^2$')
+ax.set_xticks(ds,labels=[num(d,2) for d in ds])
+ax.minorticks_off()
+ax.legend(loc='upper left',fontsize=17)
+plt.show()
+```
+
+Для каждого кадра прибавим к углу независимую гауссову ошибку
+с нулевым средним и стандартным отклонением $\sigma$. Вторая разность
+содержит комбинацию $(\varepsilon_{i+1}-2\varepsilon_i+\varepsilon_{i-1})/h^2$.
+Её дисперсия равна $6\sigma^2/h^4$. Это разброс **одной** оценки ускорения.
+Соседние оценки коррелированы, поскольку делят два исходных кадра.
+В этом опыте портим только калибровку Б. Стартовая пара и проверочная
+траектория остаются точными в пределах допуска интегратора.
+
+```{python}
+#| label: noise-sample
+sigma = .001
+rng = np.random.default_rng(42)
+noisy = qb[None,:]+rng.normal(0,sigma,size=(100,len(qb)))
+xn, yn = examples(noisy[0],h)
+print('Ожидаемое СКО шума ускорения:',np.sqrt(6)*sigma/h**2)
+print('СКО в 100 записях:',rms(np.diff(noisy-qb,n=2,axis=1)/h**2))
+```
+
+```{python}
+#| label: fig-noise
+#| fig-cap: 'Ошибка угла всего 0,001 рад. Ускорение из трёх кадров сильно разбросано.'
+fig,ax = panel(angle_axis,'Ускорение')
+axis0(ax)
+xp = np.linspace(0,2*pi,601)
+ax.scatter(xn,yn,color=blue,alpha=.60,s=34,label='из кадров')
+ax.plot(xp,exact_a(xp),'--',color=ink,lw=2.5,label='точно')
+ax.plot(xp,neural_model(noisy[0],h)(xp),color=green,lw=2.6,label='сеть')
+ax.set(xlim=(0,2*pi),xticks=[0,pi/2,pi,3*pi/2,2*pi],
+       xticklabels=['0',r'$\pi/2$',r'$\pi$',r'$3\pi/2$',r'$2\pi$'])
+ax.set_ylim(min(yn)-.4,max(yn)+1.4)
+ax.legend(loc='upper center',ncol=3,fontsize=15,columnspacing=.8)
+plt.show()
+```
+
+```{python}
+#| label: noise-table
+runs = np.array([[errors(build(q,h),seen,actual,h) for build in builders]
+                 for q in noisy])
+noise_rows = []
+for i,name in enumerate(methods[:3]):
+    ea,eq = np.median(runs[:,i,:2],axis=0)
+    count = np.count_nonzero(runs[:,i,2]>=pi)
+    noise_rows.append([name,num(ea,3),num(eq,3),int(count)])
+md_table(['Метод','Ошибка $a$','Ошибка угла','Переворотов из 100'],
+         noise_rows)
+```
+
+Медиана взята по 100 максимальным ошибкам, отдельно для каждого метода.
+Число переворотов означает пересечение $+\pi$ до конца записи, $t=4$.
+При настоящем шуме выбирают масштаб сглаживания и способ оценки производных
+по независимым калибровочным пускам. Здесь специально оставили исходную
+формулу из трёх кадров, чтобы исследовать её чувствительность.
+
+## 10. Ещё один бросок без переобучения
+
+Проверим особенно трудный случай. Критическую скорость определяет
+непрерывный закон силы. Для этого опыта стартуем точно из $(0,v_0)$,
+а обе задачи Коши интегрируем с высокой точностью. Так влияние ошибки
+закона можно отделить от сдвига порога из-за крупного шага Верле.
+При равенстве энергии высоте барьера стержень приближается к
+неустойчивому равновесию асимптотически. Для прохода нужен строгий избыток.
+
+```{python}
+#| label: replay-code
+def fly(a, v0, times):
+    def rhs(t, state):
+        q, v = state
+        return v, a(q)
+    sol = solve_ivp(rhs, (0., times[-1]), [0., v0],
+                    t_eval=times, method='DOP853',
+                    rtol=2e-11, atol=2e-13)
+    if not sol.success:
+        raise RuntimeError(sol.message)
+    return sol.y[0]
+```
+
+```{python}
+#| label: threshold-test
+v_close = 2.120
+long_t = grid(10.,.01)
+close_true = fly(exact_a,v_close,long_t)
+close_net = fly(a_b,v_close,long_t)
+print('Пороги Б и истинный:',critical_b,critical)
+print('Пробный пуск, энергия:',v_close,v_close**2/2)
+print('Максимальный угол в точной модели:', max(close_true))
+print('Первый отсчёт за верхом с сетью:',long_t[close_net>pi][0])
+```
+
+```{python}
+#| label: fig-threshold
+#| fig-cap: 'Оба расчёта стартовали из нижней точки со скоростью 2,120.'
+fig,ax = panel('$t$',angle_axis)
+ax.axhline(pi,color=grey,ls=':',lw=1.6)
+ax.text(.22,pi+.15,'верх',color=grey,fontsize=18)
+ax.plot(long_t,close_net,color=green,label='сеть Б')
+ax.plot(long_t,close_true,color=ink,ls='--',label='точный закон')
+ax.set(xlim=(0,10),ylim=(-2.50,5.5),yticks=[-2,0,2,pi,5],
+       yticklabels=['−2','0','2',r'$\pi$','5'])
+ax.legend(loc='upper left',fontsize=17)
+plt.show()
+```
+
+**Попробуйте сами.** Выберите скорость, предскажите результат по двум
+высотам барьера и запустите ячейку. Например, сравните $2{,}10$,
+$2{,}120$ и $2{,}14$. При увеличении скорости можно увидеть несколько
+оборотов. Оценки по энергии относятся к неограниченному времени.
+
+```{python}
+#| label: try-launch
+def try_launch(v0, duration=10.):
+    times = np.linspace(0,duration,1001)
+    fig,ax = panel('$t$',angle_axis)
+    for a,c,style,threshold,label in [(a_b,green,'-',critical_b,'Сеть Б'),
+                                      (exact_a,ink,'--',critical,'Точный закон')]:
+        path = fly(a,v0,times)
+        answer = 'проход' if abs(v0)>threshold else 'без прохода'
+        ax.plot(times,path,color=c,ls=style,label=label)
+        print(f'{label}. По энергии ожидается {answer}.')
+    ax.axhline(pi,ls=':',color=grey,lw=1.7)
+    ax.legend(loc='best',fontsize=16)
+    plt.show()
+
+try_launch(2.14)
+```
+
+## Проверки
+
+Числа относятся к исходным параметрам. При изменении условий физические
+проверки сохраняют смысл, а контрольные значения для демонстрации
+могут измениться.
+
+```{python}
+#| label: checks
+# Центральная разность точна на квадратичной траектории.
+assert np.allclose(examples(2*tc**2-3*tc+1,h)[1],4,atol=2e-11,rtol=0)
+assert len(tc)==87 and len(xa)==len(xb)==85 and n_future==90
+assert Ha.shape==Hb.shape==(85,12)
+assert not np.shares_memory(wa,wb)
+# Геометрия скрытого слоя и корректность градиента на всех весах.
+test_q = np.linspace(-2*pi,2*pi,401)
+assert np.allclose(features(test_q+2*pi),features(test_q),atol=2e-14)
+assert np.allclose(features(-test_q),-features(test_q),atol=2e-14)
+for H,y,W in [(Ha,ya,path_a),(Hb,yb,path_b)]:
+    w = W[3]
+    grad = H.T@(H@w-y)/len(y)
+    def loss(z):
+        return np.mean((H@z-y)**2)/2
+    eps = 1e-6
+    numerical = np.array([(loss(w+eps*d)-loss(w-eps*d))/(2*eps) for d in np.eye(M)])
+    assert np.max(abs(grad-numerical)) < 1e-9
+    assert .8*curvature(H) < 2
+    assert np.max(np.diff(training_error(H,y,W))) < 1e-12
+    assert np.allclose(W[1], .8*H.T@y/len(y))
+# Закон силы, интеграл энергии и время разворота.
+assert max(abs(exact_a(test_q)+np.sin(test_q)+np.sin(2*test_q)))<1e-13
+assert max(abs(speed**2/2+U(ref)-energy0))<1e-10
+assert max(abs(U(half)-potential(exact_a,half))) < 2e-6
+assert abs(barrier-2.25)<1e-12 and abs(U(q_turn)-energy0)<1e-12
+mark = recording(v_test,[0.,t_turn],with_speed=True)
+assert np.max(abs(mark[:,-1]-[q_turn,0.])) < 2e-10
+assert max(abs(fly(exact_a,v_test,t)-ref)) < 1.e-8
+# Максимум проверен также на сетке вчетверо мельче.
+dense_q = np.linspace(0,pi,8001)
+assert abs(max(potential(a_b,dense_q))-U_peak_b) < 2e-7
+assert np.max(abs(a_b(dense_q)-exact_a(dense_q))) < .0037
+# Сверяем итоги опытов с исходными параметрами.
+assert max(pred_a)>pi and max(pred_b)<pi and max(ref)<pi
+assert abs(rad(q_turn)-106.73036)<.0001
+assert abs(rad(max(pred_b))-106.85623)<.0001
+assert low_error<.003 and .025<max(abs(pred_b-actual))<.026
+assert abs(k_fit-1.9960733)<1e-6
+assert abs((last_fit-last_exact)-.02244)<.000005
+assert abs((last_exact-actual[-1])+.01477)<.000005
+assert np.all(conv[:,5] < conv[:,3])
+assert np.all((conv[:-1,4]/conv[1:,4]>3.8)&(conv[:-1,4]/conv[1:,4]<4.4))
+assert critical_b<v_close<critical and max(close_true)<pi<max(close_net)
+assert abs(rms(np.diff(noisy-qb,n=2,axis=1)/h**2)/(np.sqrt(6)*sigma/h**2)-1)<.06
+print('Все проверки пройдены.')
+```
+

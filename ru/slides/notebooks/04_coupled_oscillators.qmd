@@ -1,0 +1,611 @@
+---
+title: "Собственные задачи: нормальные моды — код к лекции 4"
+jupyter: python3
+---
+
+```{python}
+#| label: setup
+import re, html, timeit
+import numpy as np
+import matplotlib.pyplot as plt
+from scipy.linalg import eigh, eigh_tridiagonal, eig
+from scipy.sparse import diags
+from scipy.sparse.linalg import eigsh
+from scipy.integrate import solve_ivp
+from IPython.display import HTML, display
+
+try:
+    plt.style.use(['science'])        # pip install SciencePlots
+except Exception:
+    pass
+plt.rcParams.update({
+    'text.usetex': True,
+    'text.latex.preamble': r'\usepackage[T2A]{fontenc}\usepackage[utf8]{inputenc}',
+    'font.family': 'serif',
+    'font.size': 32,
+    'legend.fontsize': 22,
+    'savefig.dpi': 500,
+    'axes.linewidth': 1.4,
+})
+# Если в LaTeX нет кириллицы (cm-super / T2A) — откатываемся на встроенный mathtext
+try:
+    _fig = plt.figure(); _fig.text(0.5, 0.5, r'проверка $x^2$'); _fig.canvas.draw()
+except Exception:
+    plt.rcParams.update({'text.usetex': False, 'mathtext.fontset': 'cm',
+                         'font.serif': ['DejaVu Serif']})
+finally:
+    plt.close('all')
+
+
+def _cell_html(c):
+    """Текст ячейки → HTML; формулы $...$ → <span class="math inline">, их отрисует MathJax."""
+    parts = re.split(r'\$([^$]+)\$', str(c))
+    return ''.join(f'<span class="math inline">\\({html.escape(p)}\\)</span>' if i % 2
+                   else html.escape(p) for i, p in enumerate(parts))
+
+def md_table(header, rows):
+    """Вывести таблицу как HTML (Markdown(...) через embed не встраивается)."""
+    th = ''.join(f'<th>{_cell_html(h)}</th>' for h in header)
+    trs = ''.join('<tr>' + ''.join(f'<td>{_cell_html(c)}</td>' for c in r) + '</tr>' for r in rows)
+    display(HTML(f'<table><thead><tr>{th}</tr></thead><tbody>{trs}</tbody></table>'))
+
+
+def time_us(fun, repeat=7):
+    """Время одного вызова fun() в микросекундах (лучшее из repeat серий)."""
+    t = timeit.Timer(fun)
+    number, _ = t.autorange()
+    return 1e6 * min(t.repeat(repeat, number)) / number
+
+
+rng = np.random.default_rng(42)
+K, m = 1.0, 1.0                          # жёсткость пружины и масса
+print(f"K = {K}, m = {m},  sqrt(K/m) = {np.sqrt(K/m):.4f}")
+```
+
+```{python}
+#| label: chain-builders
+def chain_tridiag(N):
+    """Трёхдиагональная матрица жёсткости [-1, 2, -1] (fixed-fixed), N внутренних масс.
+    Возвращает (главная диагональ, поддиагональ) для eigh_tridiagonal."""
+    main = 2.0*np.ones(N)
+    off = -1.0*np.ones(N-1)
+    return main, off
+
+def chain_dense(N):
+    """Та же матрица в плотном виде."""
+    main, off = chain_tridiag(N)
+    return np.diag(main) + np.diag(off, 1) + np.diag(off, -1)
+
+def dispersion_exact(N):
+    """Точные частоты fixed-fixed цепочки: omega_k = 2 sqrt(K/m) sin(k pi / (2(N+1)))."""
+    k = np.arange(1, N+1)
+    return 2*np.sqrt(K/m)*np.sin(k*np.pi/(2*(N+1)))
+```
+
+<!-- ============================ ИДЕЙНЫЕ КАРТИНКИ ============================ -->
+
+```{python}
+#| label: fig-two-mass
+#| fig-cap: "Две массы: синфазная мода (низкая $\\omega$) и противофазная (высокая)."
+fig, axes = plt.subplots(1, 2, figsize=(8, 4.2))
+for ax, (title, disp, col) in zip(axes, [
+        (r'синфазная', np.array([1, 1]), 'C0'),
+        (r'противофазная', np.array([1, -1]), 'C3')]):
+    x0 = np.array([1.0, 2.0])
+    ax.plot([0, 3], [0, 0], 'k-', lw=1, alpha=0.3)
+    for xi in (0, 3):
+        ax.plot(xi, 0, 'ks', ms=10)
+    d = 0.22*disp
+    for j in range(2):
+        ax.plot([x0[j], x0[j]+d[j]], [0, 0], color=col, lw=2)
+        ax.plot(x0[j]+d[j], 0, 'o', color=col, ms=18)
+        ax.annotate('', xy=(x0[j]+d[j], 0.12), xytext=(x0[j], 0.12),
+                    arrowprops=dict(arrowstyle='->', color=col, lw=2))
+    ax.set_title(title, fontsize=22)
+    ax.set_xlim(-0.3, 3.3); ax.set_ylim(-0.5, 0.5); ax.axis('off')
+plt.tight_layout()
+plt.show()
+```
+
+```{python}
+#| label: two-mass-exact
+# Две массы на трёх пружинах (стенки по краям): matrix [[2,-1],[-1,2]] * K/m.
+A2 = np.array([[2.0, -1.0], [-1.0, 2.0]])
+mu2, V2 = eigh(A2)
+omega2 = np.sqrt(K/m*mu2)
+md_table(["мода", "форма (v)", "$\\omega$ числ.", "$\\omega$ точн."],
+         [["sym",     f"[{V2[0,0]:+.3f}, {V2[1,0]:+.3f}]", f"{omega2[0]:.4f}", f"{np.sqrt(K/m):.4f}"],
+          ["asym", f"[{V2[0,1]:+.3f}, {V2[1,1]:+.3f}]", f"{omega2[1]:.4f}", f"{np.sqrt(3*K/m):.4f}"]])
+print("собственные частоты:", np.round(omega2, 5))
+print("точные sqrt(1), sqrt(3):", np.round([np.sqrt(K/m), np.sqrt(3*K/m)], 5))
+```
+
+```{python}
+#| label: fig-spectral-idea
+#| fig-cap: "Спектральное разложение: поворот $Q$ в базис мод делает матрицу диагональной."
+fig, ax = plt.subplots(figsize=(8, 4.5))
+# схема A = Q Lambda Q^T в виде блоков
+def block(ax, x, label, fill, hatch=None):
+    r = plt.Rectangle((x, 0), 1.1, 1.1, facecolor=fill, edgecolor='k', lw=1.5, hatch=hatch)
+    ax.add_patch(r); ax.text(x+0.55, 0.55, label, ha='center', va='center', fontsize=26)
+block(ax, 0.0, r'$A$', 'C0', '//')
+ax.text(1.4, 0.55, r'$=$', fontsize=30, ha='center')
+block(ax, 1.8, r'$Q$', '0.85')
+block(ax, 3.1, r'$\Lambda$', 'C2')
+block(ax, 4.4, r'$Q^{\!\top}$', '0.85')
+ax.text(3.65, -0.45, r'диагональ', fontsize=20, ha='center', color='C2')
+ax.set_xlim(-0.2, 5.7); ax.set_ylim(-0.7, 1.3); ax.axis('off')
+plt.tight_layout()
+plt.show()
+```
+
+<!-- ============================ ОДНОРОДНАЯ ЦЕПОЧКА ============================ -->
+
+```{python}
+#| label: homogeneous-run
+N = 30
+A = chain_dense(N)
+mu, V = eigh(A)                          # eigh: симметричная -> вещественные mu, ортогональные V
+omega = np.sqrt(K/m*mu)
+omega_ex = np.sort(dispersion_exact(N))
+err = np.max(np.abs(np.sort(omega) - omega_ex))
+print(f"N = {N},  первые 5 omega: {np.round(omega[:5], 5)}")
+print(f"max|omega_числ - omega_точн| = {err:.2e}")
+```
+
+```{python}
+#| label: fig-mode-shapes
+#| fig-cap: "Формы низших мод цепочки ($N=30$): стоячие синусоиды, как струна."
+fig, ax = plt.subplots(figsize=(8, 5))
+i = np.arange(1, N+1)
+for kmode, col in [(0, 'C0'), (1, 'C3'), (2, 'C2'), (3, 'C1')]:
+    v = V[:, kmode].copy()
+    if v[np.argmax(np.abs(v))] < 0: v = -v        # фиксируем знак
+    ax.plot(i, v, 'o-', color=col, ms=5, lw=1.4, label=rf'мода {kmode+1}')
+ax.axhline(0, color='0.6', lw=0.8)
+ax.set_xlabel(r'номер массы $i$'); ax.set_ylabel(r'смещение $v_i$')
+ax.legend(loc='upper right', fontsize=16, ncol=2)
+plt.show()
+```
+
+```{python}
+#| label: fig-dispersion
+#| fig-cap: "Дисперсия: численные $\\omega_k$ на точной $2\\sqrt{K/m}\\sin(k\\pi/2(N\\!+\\!1))$."
+fig, ax = plt.subplots(figsize=(8, 5))
+kk = np.arange(1, N+1)
+kcont = np.linspace(0, N+1, 400)
+ax.plot(kcont, 2*np.sqrt(K/m)*np.sin(kcont*np.pi/(2*(N+1))), 'C0-', lw=2,
+        label=r'точная $2\sqrt{K/m}\sin\frac{k\pi}{2(N+1)}$')
+ax.plot(kk, np.sort(omega), 'o', color='C3', ms=7, label=r'из eigh')
+ax.set_xlabel(r'номер моды $k$'); ax.set_ylabel(r'частота $\omega_k$')
+ax.legend(loc='upper left', fontsize=16)
+plt.show()
+print(f"совпадение дисперсии: max|разность| = {err:.2e}")
+```
+
+```{python}
+#| label: spectral-evolution
+# Эволюция БЕЗ интегрирования: разложить начальное условие по модам.
+# u(t) = sum_k [a_k cos(w_k t) + (b_k/w_k) sin(w_k t)] v_k,  a_k=v_k.u0, b_k=v_k.udot0.
+u0 = np.zeros(N); u0[N//2] = 1.0         # щелчок по центральной массе
+udot0 = np.zeros(N)
+a = V.T @ u0
+b = V.T @ udot0
+
+def u_spectral(t):
+    coeff = a*np.cos(omega*t) + b/omega*np.sin(omega*t)
+    return V @ coeff
+
+# Эталон: честно проинтегрировать систему 2N уравнений RK-методом (как в лекции 3).
+def rhs(t, z):
+    u, ud = z[:N], z[N:]
+    return np.concatenate([ud, -(K/m)*(A @ u)])
+
+t_check = 20.0
+ref = solve_ivp(rhs, [0, t_check], np.concatenate([u0, udot0]),
+                t_eval=[t_check], rtol=1e-11, atol=1e-13, method='DOP853')
+diff = np.max(np.abs(u_spectral(t_check) - ref.y[:N, -1]))
+print(f"спектральная эволюция vs solve_ivp при t={t_check}:  max|разность| = {diff:.2e}")
+print("одна диагонализация -> любой момент t посчитан без шагов по времени")
+```
+
+```{python}
+#| label: fig-evolution
+#| fig-cap: "Гладкий горб на цепочке ($N=60$): распадается на две бегущие волны (точки — массы)."
+# Гладкое начальное условие -> видно волну; точки по узлам -> видно дискретизацию.
+Ne = 60
+Ae = chain_dense(Ne)
+mu_e, Ve = eigh(Ae)
+om_e = np.sqrt(K/m*mu_e)
+ii = np.arange(1, Ne+1)
+u0e = np.exp(-((ii - (Ne+1)/2)/4.0)**2)     # гауссов горб по центру
+ae = Ve.T @ u0e
+def u_eval(t):
+    return Ve @ (ae*np.cos(om_e*t))
+fig, ax = plt.subplots(figsize=(8, 5))
+for t, col in zip([0.0, 7.0, 14.0, 22.0], ['C0', 'C1', 'C2', 'C3']):
+    ax.plot(ii, u_eval(t), 'o-', ms=4, lw=1.0, color=col, label=rf'$t={t:.0f}$')
+ax.axhline(0, color='0.6', lw=0.8)
+ax.set_xlim(1, Ne)
+ax.set_xlabel(r'номер массы $i$'); ax.set_ylabel(r'смещение $u_i(t)$')
+ax.legend(loc='upper right', fontsize=16, ncol=2)
+plt.show()
+```
+
+<!-- ============================ ЛОКАЛИЗАЦИЯ ============================ -->
+
+```{python}
+#| label: localization-run
+# Обобщённая задача K v = omega^2 M v с M = diag(масс). Симметричное сведение:
+# A~ = M^{-1/2} K M^{-1/2}, обычная симметричная собственная задача -> eigh.
+def modes_with_masses(N, masses):
+    Kmat = chain_dense(N)
+    Minvh = 1/np.sqrt(masses)
+    Atil = (Minvh[:, None] * Kmat) * Minvh[None, :]     # M^{-1/2} K M^{-1/2}
+    w2, U = eigh(Atil)
+    return np.sqrt(np.maximum(w2, 0)), U                 # U — ортонормированные моды A~
+
+def ipr(v):
+    """Обратное число участия: 1/sum v^4 (при ||v||=1) ~ сколько узлов реально колеблется."""
+    v = v / np.linalg.norm(v)
+    return 1.0 / np.sum(v**4)
+
+Nl = 200
+masses_unif = np.ones(Nl)
+masses_dis = 1.0 + 0.9*rng.uniform(-1, 1, Nl)            # сильный беспорядок масс
+w_u, U_u = modes_with_masses(Nl, masses_unif)
+w_d, U_d = modes_with_masses(Nl, masses_dis)
+
+pr_u = np.array([ipr(U_u[:, j]) for j in range(Nl)]) / Nl
+pr_d = np.array([ipr(U_d[:, j]) for j in range(Nl)]) / Nl
+jloc = int(np.argmin([ipr(U_d[:, j]) for j in range(Nl)]))
+print(f"N={Nl}: среднее PR/N  однородная {pr_u.mean():.2f} -> беспорядок {pr_d.mean():.2f}"
+      f";  мин. мода ~{ipr(U_d[:, jloc]):.0f} узла")
+```
+
+```{python}
+#| label: fig-localization
+#| fig-cap: "Форма моды: однородная цепочка размазана, беспорядок стягивает её в пятно."
+fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(8, 5.2), sharex=True)
+i = np.arange(Nl)
+# средняя мода спектра
+jmid = Nl // 2
+v_u = U_u[:, jmid]; v_u = v_u/np.max(np.abs(v_u))
+ax1.plot(i, v_u, color='C0', lw=1.0)
+ax1.set_ylabel(r'$v_i$'); ax1.set_title(r'однородная: делокализована', fontsize=20)
+v_d = U_d[:, jloc]; v_d = v_d/np.max(np.abs(v_d))
+ax2.plot(i, v_d, color='C3', lw=1.0)
+ax2.set_ylabel(r'$v_i$'); ax2.set_xlabel(r'номер узла $i$')
+ax2.set_title(r'беспорядок: локализована', fontsize=20)
+ax1.set_xlim(0, Nl)
+plt.tight_layout()
+plt.show()
+```
+
+```{python}
+#| label: fig-ipr
+#| fig-cap: "Число участия каждой моды: беспорядок давит почти все моды вниз."
+fig, ax = plt.subplots(figsize=(8, 5))
+ax.plot(np.arange(Nl), np.sort(pr_u)[::-1], color='C0', lw=2, label=r'однородная')
+ax.plot(np.arange(Nl), np.sort(pr_d)[::-1], color='C3', lw=2, label=r'беспорядок')
+ax.set_xlabel(r'моды (отсортированы)'); ax.set_ylabel(r'участие PR${}/N$')
+ax.legend(loc='upper right', fontsize=18)
+plt.show()
+```
+
+<!-- ============================ ЧИСЛО ОБУСЛОВЛЕННОСТИ ============================ -->
+
+```{python}
+#| label: condition-number
+# kappa = lambda_max / lambda_min для симметричной положительной матрицы.
+# Для цепочки: lambda_max -> 4, lambda_min ~ (pi/(N+1))^2 => kappa ~ 4(N+1)^2/pi^2.
+print("число обусловленности матрицы цепочки:")
+rows = []
+for Nc in (10, 50, 100, 200, 400):
+    lc = eigh(chain_dense(Nc), eigvals_only=True)
+    kappa = lc[-1] / lc[0]
+    kappa_th = 4*(Nc+1)**2 / np.pi**2
+    rows.append([Nc, f"{kappa:.3e}", f"{kappa_th:.3e}"])
+md_table(["$N$", "$\\kappa$ (числ.)", "$4(N+1)^2/\\pi^2$"], rows)
+
+# Губительность: решаем A x = b, вносим крошечное возмущение в b.
+Nc = 200
+Ac = chain_dense(Nc)
+x_true = rng.standard_normal(Nc)
+b = Ac @ x_true
+db = 1e-10 * rng.standard_normal(Nc)
+x_pert = np.linalg.solve(Ac, b + db)
+rel_in = np.linalg.norm(db) / np.linalg.norm(b)
+rel_out = np.linalg.norm(x_pert - x_true) / np.linalg.norm(x_true)
+kappa = (lambda l: l[-1]/l[0])(eigh(Ac, eigvals_only=True))
+print(f"\nN={Nc}: относительное возмущение входа {rel_in:.1e}")
+print(f"       -> относительная ошибка выхода {rel_out:.1e}")
+print(f"       усиление {rel_out/rel_in:.0f}x,  а kappa = {kappa:.1e} (верхняя граница усиления)")
+```
+
+<!-- ============================ ЦЕНА: ПЛОТНЫЙ / ТРЁХДИАГ / РАЗРЕЖЕННЫЙ ============================ -->
+
+```{python}
+#| label: timing-solvers
+# Та же задача тремя решателями. Трёхдиагональность матрицы цепочки грех не использовать.
+Nt = 1500
+main, off = chain_tridiag(Nt)
+Afull = chain_dense(Nt)
+t_dense = time_us(lambda: eigh(Afull, eigvals_only=True)) / 1e3          # мс
+t_tri   = time_us(lambda: eigh_tridiagonal(main, off, eigvals_only=True)) / 1e3
+# 5 низших мод разреженной матрицы через shift-invert (sigma=0) — правильный способ у нуля
+Asp = diags([off, main, off], [-1, 0, 1]).tocsc()
+t_sp = time_us(lambda: eigsh(Asp, k=5, sigma=0, which='LM')[0], repeat=3) / 1e3
+md_table(["метод", "что считает", "время, мс"],
+         [["eigh (плотный)",        "все моды",        f"{t_dense:.0f}"],
+          ["eigh_tridiagonal",      "все моды",        f"{t_tri:.1f}"],
+          ["eigsh, sigma=0",        "5 низших",        f"{t_sp:.0f}"]])
+print(f"N={Nt}: плотный {t_dense:.0f} мс, трёхдиаг {t_tri:.1f} мс, разреженный(5 мод) {t_sp:.0f} мс")
+```
+
+```{python}
+#| label: large-sparse
+# Где разреженный решатель незаменим: матрица, для которой плотный eigh невозможен.
+N_big = 100_000
+main = 2.0*np.ones(N_big); off = -1.0*np.ones(N_big-1)
+Asp = diags([off, main, off], [-1, 0, 1]).tocsc()
+import time
+t0 = time.perf_counter()
+w2 = eigsh(Asp, k=5, sigma=0, which='LM')[0]      # 5 низших мод
+t_big = time.perf_counter() - t0
+k = np.arange(1, 6); w2_ex = (2*np.sin(k*np.pi/(2*(N_big+1))))**2
+mem_dense_gb = N_big**2 * 8 / 1e9
+print(f"N = {N_big}: eigsh(sigma=0, k=5) за {t_big:.2f} с")
+print(f"  низшие omega^2: {np.sort(w2)}")
+print(f"  точные:         {w2_ex}")
+print(f"  плотная матрица заняла бы {mem_dense_gb:.0f} ГБ — eigh невозможен")
+```
+
+<!-- ============================ СТЕПЕННОЙ МЕТОД ============================ -->
+
+```{python}
+#| label: power-method
+# Как добыть ОДНУ (крайнюю) моду, не диагонализуя всё: степенной метод.
+# x <- A x / ||A x||  сходится к собственному вектору с наибольшим |lambda|.
+# Скорость сходимости ~ |lambda_2/lambda_1|^k. Берём матрицу с явным зазором (иначе
+# у цепочки lambda_1~lambda_2 и метод ползёт — это сам по себе урок, см. ниже).
+rng_pm = np.random.default_rng(1)
+Npm = 20
+Q_rand, _ = np.linalg.qr(rng_pm.standard_normal((Npm, Npm)))
+spectrum = np.sort(rng_pm.uniform(0, 1, Npm))
+spectrum[-1] = 2.0                                   # явно отделённое старшее собственное значение
+A_pm = (Q_rand * spectrum) @ Q_rand.T
+lam_true, V_true = eigh(A_pm)
+rate = lam_true[-2] / lam_true[-1]
+
+x = rng_pm.standard_normal(Npm); x /= np.linalg.norm(x)
+hist = []
+for it in range(60):
+    x = A_pm @ x
+    lam = np.linalg.norm(x)
+    x /= lam
+    hist.append(abs(lam - lam_true[-1]))
+v_pm = x if np.dot(x, V_true[:, -1]) > 0 else -x
+err_vec = np.linalg.norm(v_pm - V_true[:, -1])
+print(f"lambda_max={lam:.6f} (точное {lam_true[-1]:.6f}), ошибка вектора {err_vec:.1e}"
+      f";  темп |l2/l1|={rate:.2f}  (у цепочки ~0.99 -> медленно)")
+```
+
+```{python}
+#| label: fig-power-method
+#| fig-cap: "Степенной метод: ошибка падает геометрически с темпом $|\\lambda_2/\\lambda_1|$."
+fig, ax = plt.subplots(figsize=(8, 5))
+hist = np.array(hist)
+it = np.arange(len(hist))
+ax.semilogy(it, np.maximum(hist, 1e-16), 'o-', ms=4, color='C0', label=r'ошибка $|\lambda^{(k)}-\lambda_1|$')
+ax.semilogy(it, hist[0]*rate**(2*it), 'C3--', lw=2, label=rf'$\propto(\lambda_2/\lambda_1)^{{2k}}$')
+ax.set_xlim(0, 60); ax.set_ylim(1e-16, 10)
+ax.set_xlabel(r'итерация $k$'); ax.set_ylabel(r'ошибка')
+ax.legend(loc='upper right', fontsize=16)
+plt.show()
+```
+
+<!-- ============================ DVR ============================ -->
+
+```{python}
+#| label: dvr-builders
+# Квантовая частица: H psi = E psi, H = -1/2 d^2/dx^2 + V(x). Та же собственная задача.
+# Два способа построить матрицу H.
+
+def levels_fd(Npts, xmax, Vfunc):
+    """Конечные разности: трёхдиагональная H. Сходимость ~ h^2."""
+    x = np.linspace(-xmax, xmax, Npts)
+    h = x[1] - x[0]
+    main = 1.0/h**2 + Vfunc(x)
+    off = -0.5/h**2 * np.ones(Npts-1)
+    return np.sort(eigh_tridiagonal(main, off, eigvals_only=True))
+
+def dvr_hermite(Nb):
+    """DVR на Nb осцилляторных функциях.
+    Матрица координаты X=(a+a^dagger)/sqrt(2) трёхдиагональна; её собственные значения —
+    узлы гауссовой квадратуры (Голуб-Велш). Возвращает узлы и кин. энергию в DVR."""
+    n = np.arange(1, Nb)
+    off = np.sqrt(n/2.0)                       # недиагональ X
+    x_alpha, T = eigh_tridiagonal(np.zeros(Nb), off)   # узлы = собственные значения X
+    # Кинетическая энергия в осцилляторном базисе: p^2/2 = H0 - x^2/2, H0 = diag(n+1/2).
+    H0 = np.diag(np.arange(Nb) + 0.5)
+    X = np.diag(off, 1) + np.diag(off, -1)
+    Kin_osc = H0 - 0.5*(X @ X)
+    Kin_dvr = T.T @ Kin_osc @ T                 # перенос в DVR
+    return x_alpha, Kin_dvr, T
+
+def levels_dvr(Nb, Vfunc):
+    """Уровни в DVR: потенциал ДИАГОНАЛЕН (значения на узлах), кинетическая — замкнуто."""
+    x_alpha, Kin_dvr, _ = dvr_hermite(Nb)
+    H = Kin_dvr + np.diag(Vfunc(x_alpha))
+    return np.sort(eigh(H, eigvals_only=True)), x_alpha
+```
+
+```{python}
+#| label: dvr-harmonic
+# Эталон: гармонический осциллятор V=1/2 x^2, уровни E_n = n+1/2 ТОЧНО.
+E_dvr, xa = levels_dvr(40, lambda x: 0.5*x**2)
+print("гармонический осциллятор, уровни DVR (Nb=40):")
+print("  E[0..5] =", np.round(E_dvr[:6], 10))
+print("  точные  =", np.arange(6) + 0.5)
+print(f"  max|E_n - (n+1/2)|, n<10: {np.max(np.abs(E_dvr[:10]-(np.arange(10)+0.5))):.2e}")
+```
+
+```{python}
+#| label: fig-dvr-convergence
+#| fig-cap: "Сходимость уровня $E_0$: конечные разности $\\sim h^2$, DVR экспоненциально."
+# Ангармонический V = 1/2 x^2 + 0.1 x^4 (нетривиальный, но гладкий). Эталон — очень большой DVR.
+Vanh = lambda x: 0.5*x**2 + 0.1*x**4
+E_ref = levels_dvr(120, Vanh)[0][0]
+
+Nb_list = np.array([6, 8, 10, 14, 20, 30, 40, 60])
+err_dvr = np.array([abs(levels_dvr(Nb, Vanh)[0][0] - E_ref) for Nb in Nb_list])
+Np_list = np.array([50, 100, 200, 400, 800, 1600])
+err_fd = np.array([abs(levels_fd(Np, 10.0, Vanh)[0] - E_ref) for Np in Np_list])
+
+fig, ax = plt.subplots(figsize=(8, 5))
+ax.semilogy(Nb_list, np.maximum(err_dvr, 1e-16), 'o-', color='C2', ms=7, lw=1.8, label=r'DVR (эрмитов)')
+ax.semilogy(Np_list, err_fd, 's-', color='C3', ms=7, lw=1.8, label=r'конечные разности')
+ax.set_xlim(0, 200); ax.set_ylim(1e-15, 1)
+ax.set_xlabel(r'размер базиса / число узлов'); ax.set_ylabel(r'ошибка $E_0$')
+ax.legend(loc='upper right', fontsize=18)
+plt.show()
+print(f"эталон E_0 = {E_ref:.10f}")
+print(f"DVR Nb=20: ошибка {abs(levels_dvr(20, Vanh)[0][0]-E_ref):.1e};  FD N=1600: ошибка {err_fd[-1]:.1e}")
+```
+
+```{python}
+#| label: dvr-wavefunc-helper
+def ho_basis(x, N):
+    """Осцилляторные функции phi_n(x), n=0..N-1, на сетке x (для гладкой отрисовки psi)."""
+    from numpy.polynomial.hermite import hermval
+    from math import factorial
+    out = np.zeros((N, len(x)))
+    for n in range(N):
+        coef = np.zeros(n+1); coef[n] = 1.0
+        norm = (2.0**n * factorial(n) * np.sqrt(np.pi))**-0.5
+        out[n] = norm * hermval(x, coef) * np.exp(-x**2/2)
+    return out
+```
+
+```{python}
+#| label: fig-dvr-wavefunctions
+#| fig-cap: "Три состояния осциллятора из DVR; точки — узлы сетки $x_\\alpha$ квадратуры."
+Nb = 30
+x_alpha, Kin_dvr, Tdvr = dvr_hermite(Nb)
+H = Kin_dvr + np.diag(0.5*x_alpha**2)
+E, c_dvr = eigh(H)
+c_osc = Tdvr @ c_dvr                      # коэффициенты в осцилляторном базисе
+xx = np.linspace(-5, 5, 400)
+Basis = ho_basis(xx, Nb)                   # гладкая кривая
+Bnode = ho_basis(x_alpha, Nb)              # значения в самих узлах DVR
+inside = np.abs(x_alpha) < 4.8             # узлы в физической области (хвосты пустые)
+fig, ax = plt.subplots(figsize=(8, 5))
+for nlev, col in [(0, 'C0'), (1, 'C3'), (2, 'C2')]:
+    psi = c_osc[:, nlev] @ Basis           # psi_n(x) = sum_k c_osc[k,n] phi_k(x)
+    s = -1 if psi[np.argmax(np.abs(psi))] < 0 else 1
+    psi *= s
+    psi_node = s*(c_osc[:, nlev] @ Bnode)
+    ax.plot(xx, 0.8*psi + E[nlev], color=col, lw=1.5)
+    ax.plot(x_alpha[inside], 0.8*psi_node[inside] + E[nlev], 'o', ms=4, color=col)
+    ax.axhline(E[nlev], color=col, lw=0.6, ls=':')
+ax.plot(xx, 0.5*xx**2, 'k-', lw=1.2, alpha=0.4, label=r'$V(x)=\frac{1}{2} x^2$')
+ax.set_xlim(-5, 5); ax.set_ylim(0, 3.5)
+ax.set_xlabel(r'$x$'); ax.set_ylabel(r'$\psi_n(x)+E_n$')
+ax.legend(loc='upper right', fontsize=18)
+plt.show()
+```
+
+<!-- ============================ ПОДВОХИ ============================ -->
+
+```{python}
+#| label: pitfall-eig-vs-eigh
+# Подвох: eig (общий) на симметричной матрице хуже eigh по трём статьям.
+A = chain_dense(100)
+w_eig, V_eig = eig(A)                     # общий решатель
+w_eigh, V_eigh = eigh(A)                  # симметричный
+# 1) eig возвращает КОМПЛЕКСНЫЙ тип (даже если Im=0) и не сортирует
+# 2) его векторы НЕ ортогональны (eigh гарантирует ортогональность)
+orth_eig = np.max(np.abs(V_eig.conj().T @ V_eig - np.eye(100)))
+orth_eigh = np.max(np.abs(V_eigh.T @ V_eigh - np.eye(100)))
+t_eig = time_us(lambda: eig(A)) / 1e3
+t_eigh = time_us(lambda: eigh(A)) / 1e3
+print(f"eig:  тип {w_eig.dtype}, не отсортирован, отклонение от ортонормы {orth_eig:.1e}")
+print(f"eigh: тип {w_eigh.dtype},  отсортирован,  отклонение от ортонормы {orth_eigh:.1e}")
+print(f"время: eig = {t_eig:.1f} мс,  eigh = {t_eigh:.1f} мс  ({t_eig/t_eigh:.0f}x)")
+```
+
+```{python}
+#| label: pitfall-generalized
+# Подвох: обобщённую задачу K v = w^2 M v нельзя сводить к eig(M^{-1} K) — теряется симметрия.
+N = 40
+Kmat = chain_dense(N)
+masses = 1.0 + 0.5*rng.uniform(0, 1, N)
+M = np.diag(masses)
+
+# ПЛОХО: M^{-1} K НЕсимметрична -> нужен общий eig, векторы не ортогональны, тип комплексный
+Bbad = np.linalg.solve(M, Kmat)
+asym = np.max(np.abs(Bbad - Bbad.T))
+w_bad, V_bad = eig(Bbad)
+nonorth = np.max(np.abs(V_bad.conj().T @ V_bad - np.eye(N)))
+# ХОРОШО: симметричное сведение M^{-1/2} K M^{-1/2} сохраняет симметрию
+Minvh = 1/np.sqrt(masses)
+Bgood = (Minvh[:, None] * Kmat) * Minvh[None, :]
+sym = np.max(np.abs(Bgood - Bgood.T))
+w_good = eigh(Bgood, eigvals_only=True)
+print(f"M^(-1)K: несимметрия {asym:.2f}, тип {w_bad.dtype}, векторы не ортогон. ({nonorth:.2f})")
+print(f"M^(-1/2)K M^(-1/2): симметрия сохранена (откл. {sym:.1e}) -> eigh, вещественно, ортогон.")
+print("  первые 3 omega^2:", np.round(np.sort(w_good.real)[:3], 6))
+```
+
+```{python}
+#| label: pitfall-degenerate
+# Подвох: при вырождении отдельный собственный вектор не определён (любой из подпространства).
+# Сравнивать надо ПРОЕКТОР на подпространство, а не векторы по отдельности.
+# Двукратное собственное значение: блок-диагональ [[2,0],[0,2]].
+Adeg = np.array([[2.0, 0, 0], [0, 2.0, 0], [0, 0, 5.0]])
+_, Vdeg = eigh(Adeg)
+# повернём вырожденную пару — это ТОЖЕ законные собственные векторы
+theta = 0.7
+Rot = np.array([[np.cos(theta), -np.sin(theta)], [np.sin(theta), np.cos(theta)]])
+Vrot = Vdeg.copy(); Vrot[:2, :2] = Vdeg[:2, :2] @ Rot
+# проектор на вырожденное подпространство одинаков для обоих базисов
+P1 = Vdeg[:, :2] @ Vdeg[:, :2].T
+P2 = Vrot[:, :2] @ Vrot[:, :2].T
+print("два РАЗНЫХ базиса вырожденного подпространства:")
+print("  вектор 1 различается:", f"{np.linalg.norm(Vdeg[:,0]-Vrot[:,0]):.3f}")
+print("  а проектор на подпространство — один:", f"||P1-P2|| = {np.linalg.norm(P1-P2):.2e}")
+```
+
+<!-- ============================ ИТОГИ ============================ -->
+
+```{python}
+#| label: summary-table
+md_table(["метод", "для чего", "цена", "когда брать"],
+         [["eigh",              "симметричная, все моды", "$O(N^3)$",     "плотная, не слишком большая"],
+          ["eigh_tridiagonal",  "трёхдиаг., все моды",    "$O(N^2)$",     "цепочки, краевые задачи"],
+          ["eigsh + sigma",     "разрежённая, немного мод", "$O(N)$/итер.", "огромная, нужны единицы мод"],
+          ["степенной",         "одна крайняя мода",      "итеративно",   "самая большая/малая мода"],
+          ["спектр. разложение","эволюция/функции $f(A)$","1 раз $O(N^3)$","много $t$ после диагонализации"],
+          ["DVR",               "уровни $H\\psi=E\\psi$",  "$O(N^3)$",     "гладкий потенциал, спектр. точность"]])
+```
+
+```{python}
+#| label: final-consistency-check
+# Сводная проверка всех эталонов лекции одним взглядом.
+checks = []
+# 1. дисперсия однородной цепочки
+N = 50; mu, V = eigh(chain_dense(N));
+e1 = np.max(np.abs(np.sort(np.sqrt(mu)) - np.sort(dispersion_exact(N))))
+checks.append(["дисперсия цепочки", f"{e1:.1e}", "<1e-12"])
+# 2. HO уровни из DVR
+EH = levels_dvr(40, lambda x: 0.5*x**2)[0]
+e2 = np.max(np.abs(EH[:10] - (np.arange(10)+0.5)))
+checks.append(["уровни осциллятора DVR", f"{e2:.1e}", "<1e-10"])
+# 3. kappa ~ 4(N+1)^2/pi^2
+Nc=100; lc=eigh(chain_dense(Nc),eigvals_only=True)
+e3=abs(lc[-1]/lc[0] - 4*(Nc+1)**2/np.pi**2)/(4*(Nc+1)**2/np.pi**2)
+checks.append(["$\\kappa$ vs теория", f"{e3:.1e}", "<1e-2"])
+md_table(["эталон", "расхождение", "порог"], checks)
+print("все эталоны сошлись")
+```

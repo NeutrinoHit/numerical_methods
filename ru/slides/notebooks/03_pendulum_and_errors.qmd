@@ -1,0 +1,795 @@
+---
+title: "Обыкновенные дифференциальные уравнения: маятник — код к лекции 3"
+jupyter: python3
+---
+
+```{python}
+#| label: setup
+import re, html, timeit
+from functools import lru_cache
+
+import numpy as np
+import matplotlib.pyplot as plt
+from scipy.integrate import solve_ivp, solve_bvp
+from scipy.optimize import brentq
+from scipy.special import ellipk
+from IPython.display import HTML, display
+
+try:
+    plt.style.use(['science'])        # pip install SciencePlots
+except Exception:
+    pass
+plt.rcParams.update({
+    'text.usetex': True,
+    'text.latex.preamble': r'\usepackage[T2A]{fontenc}\usepackage[utf8]{inputenc}',
+    'font.family': 'serif',
+    'font.size': 32,
+    'legend.fontsize': 22,
+    'savefig.dpi': 500,
+    'axes.linewidth': 1.4,
+})
+# Если в LaTeX нет кириллицы (cm-super / T2A) — откатываемся на встроенный mathtext
+try:
+    _fig = plt.figure(); _fig.text(0.5, 0.5, r'проверка $x^2$'); _fig.canvas.draw()
+except Exception:
+    plt.rcParams.update({'text.usetex': False, 'mathtext.fontset': 'cm',
+                         'font.serif': ['DejaVu Serif']})
+finally:
+    plt.close('all')
+
+
+def _cell_html(c):
+    """Текст ячейки → HTML; формулы $...$ → <span class="math inline">, их отрисует MathJax."""
+    parts = re.split(r'\$([^$]+)\$', str(c))
+    return ''.join(f'<span class="math inline">\\({html.escape(p)}\\)</span>' if i % 2
+                   else html.escape(p) for i, p in enumerate(parts))
+
+def md_table(header, rows):
+    """Вывести таблицу как HTML (Markdown(...) через embed не встраивается)."""
+    th = ''.join(f'<th>{_cell_html(h)}</th>' for h in header)
+    trs = ''.join('<tr>' + ''.join(f'<td>{_cell_html(c)}</td>' for c in r) + '</tr>' for r in rows)
+    display(HTML(f'<table><thead><tr>{th}</tr></thead><tbody>{trs}</tbody></table>'))
+
+
+def time_us(fun, repeat=7):
+    """Время одного вызова fun() в микросекундах (лучшее из repeat серий)."""
+    t = timeit.Timer(fun)
+    number, _ = t.autorange()
+    return 1e6 * min(t.repeat(repeat, number)) / number
+
+
+g, L = 9.81, 1.0          # ускорение свободного падения и длина маятника
+w0 = np.sqrt(g / L)       # собственная частота малых колебаний
+T0 = 2*np.pi / w0         # период малых колебаний
+print(f"omega_0 = {w0:.6f} рад/с,  T0 = {T0:.6f} с")
+```
+
+```{python}
+#| label: rhs
+def rhs_pendulum(t, y):
+    """Правая часть маятника: y = [theta, omega], y' = [omega, -(g/L) sin theta]."""
+    theta, omega = y
+    return np.array([omega, -(g/L)*np.sin(theta)])
+
+def rhs_harmonic(t, y):
+    """Малые колебания: sin theta -> theta. Есть точное решение."""
+    theta, omega = y
+    return np.array([omega, -(g/L)*theta])
+
+def energy(y):
+    """Энергия на единицу массы: E = 1/2 (L omega)^2 + g L (1 - cos theta)."""
+    theta, omega = y[0], y[1]
+    return 0.5*(L*omega)**2 + g*L*(1 - np.cos(theta))
+
+def energy_harmonic(y):
+    """Энергия в приближении малых колебаний: E = 1/2 (L omega)^2 + 1/2 g L theta^2."""
+    theta, omega = y[0], y[1]
+    return 0.5*(L*omega)**2 + 0.5*g*L*theta**2
+```
+
+```{python}
+#| label: integrators
+# Все интеграторы одного вида: integrator(f, y0, t) -> массив Y формы (2, len(t)).
+# Шаг постоянный: t = np.linspace(...). Правая часть f(t, y) возвращает [omega, alpha].
+
+def euler_explicit(f, y0, t):
+    """Явный Эйлер: y_{n+1} = y_n + h f(t_n, y_n). Порядок 1."""
+    Y = np.empty((len(y0), len(t))); Y[:, 0] = y0
+    for n in range(len(t) - 1):
+        h = t[n+1] - t[n]
+        Y[:, n+1] = Y[:, n] + h*f(t[n], Y[:, n])
+    return Y
+
+def euler_symplectic(f, y0, t):
+    """Симплектический (полунеявный) Эйлер: сначала скорость, потом координата по НОВОЙ скорости.
+    Для y=[theta, omega]:  omega_{n+1}=omega_n+h*alpha(theta_n);  theta_{n+1}=theta_n+h*omega_{n+1}."""
+    Y = np.empty((len(y0), len(t))); Y[:, 0] = y0
+    for n in range(len(t) - 1):
+        h = t[n+1] - t[n]
+        theta, omega = Y[:, n]
+        alpha = f(t[n], Y[:, n])[1]        # ускорение в старой точке
+        omega_new = omega + h*alpha
+        theta_new = theta + h*omega_new    # координата по новой скорости
+        Y[:, n+1] = [theta_new, omega_new]
+    return Y
+
+def rk2_midpoint(f, y0, t):
+    """RK2 (средняя точка): пробный полушаг, наклон в середине. Порядок 2."""
+    Y = np.empty((len(y0), len(t))); Y[:, 0] = y0
+    for n in range(len(t) - 1):
+        h = t[n+1] - t[n]
+        k1 = f(t[n], Y[:, n])
+        k2 = f(t[n] + 0.5*h, Y[:, n] + 0.5*h*k1)
+        Y[:, n+1] = Y[:, n] + h*k2
+    return Y
+
+def rk4(f, y0, t):
+    """Классический RK4: четыре наклона, веса 1-2-2-1. Порядок 4."""
+    Y = np.empty((len(y0), len(t))); Y[:, 0] = y0
+    for n in range(len(t) - 1):
+        h = t[n+1] - t[n]
+        yn, tn = Y[:, n], t[n]
+        k1 = f(tn, yn)
+        k2 = f(tn + 0.5*h, yn + 0.5*h*k1)
+        k3 = f(tn + 0.5*h, yn + 0.5*h*k2)
+        k4 = f(tn + h,     yn + h*k3)
+        Y[:, n+1] = yn + h/6*(k1 + 2*k2 + 2*k3 + k4)
+    return Y
+
+def verlet(f, y0, t):
+    """Скоростной Верле (leapfrog) для y''=a(theta). Симплектичен, обратим во времени. Порядок 2.
+    a_n = alpha(theta_n);  theta_{n+1}=theta_n+h omega_n+1/2 h^2 a_n;
+    a_{n+1}=alpha(theta_{n+1});  omega_{n+1}=omega_n+1/2 h (a_n+a_{n+1})."""
+    Y = np.empty((len(y0), len(t))); Y[:, 0] = y0
+    theta, omega = y0
+    a = f(t[0], [theta, omega])[1]
+    for n in range(len(t) - 1):
+        h = t[n+1] - t[n]
+        theta = theta + h*omega + 0.5*h*h*a
+        a_new = f(t[n+1], [theta, 0.0])[1]      # ускорение от координаты (от omega не зависит без трения)
+        omega = omega + 0.5*h*(a + a_new)
+        a = a_new
+        Y[:, n+1] = [theta, omega]
+    return Y
+
+INTEGRATORS = {
+    "Эйлер явный":        euler_explicit,
+    "Эйлер симплект.":    euler_symplectic,
+    "RK2":                rk2_midpoint,
+    "RK4":                rk4,
+    "Верле":              verlet,
+}
+```
+
+<!-- ============================ ИДЕЙНЫЕ КАРТИНКИ МЕТОДОВ ============================ -->
+
+```{python}
+#| label: fig-euler-idea
+#| fig-cap: "Явный Эйлер: шаг по касательной из начала точки."
+tt = np.linspace(0, 1.6, 400)
+y_true = np.exp(0.9*tt)                    # игрушечная y'=0.9 y для картинки
+fig, ax = plt.subplots(figsize=(8, 5))
+ax.plot(tt, y_true, lw=2, label=r'точное $y(t)$')
+yn = 1.0; h = 0.6
+for tn in (0.0, 0.6, 1.2):
+    yn_true = np.exp(0.9*tn)
+    slope = 0.9*yn_true
+    ax.plot([tn, tn+h], [yn_true, yn_true+h*slope], 'o-', color='C3', lw=1.8, ms=8)
+ax.annotate(r'$h$', (0.3, 0.92), fontsize=24)
+# подпись «наклон» — в свободную область справа-снизу, со стрелкой к касательной
+ax.annotate(r'наклон $f(t_n,y_n)$', xy=(0.9, 1.9), xytext=(1.02, 1.15),
+            color='C3', fontsize=20,
+            arrowprops=dict(arrowstyle='->', color='C3', lw=1.2))
+ax.set_xlim(0, 1.6); ax.set_ylim(0.8, 4.5)
+ax.set_xlabel(r'$t$'); ax.set_ylabel(r'$y$'); ax.legend(loc='upper left')
+plt.show()
+```
+
+```{python}
+#| label: fig-rk-idea
+#| fig-cap: "RK4: четыре пробных наклона $k_1\\dots k_4$, усреднение с весами $1\\!:\\!2\\!:\\!2\\!:\\!1$."
+lam = 0.9
+tt = np.linspace(0, 1.0, 400)
+y_true = np.exp(lam*tt)
+fig, ax = plt.subplots(figsize=(8, 5))
+ax.plot(tt, y_true, lw=2, label=r'точное $y(t)$')
+y0_, h = 1.0, 0.9
+k1 = lam*y0_
+k2 = lam*(y0_ + 0.5*h*k1)
+k3 = lam*(y0_ + 0.5*h*k2)
+k4 = lam*(y0_ + h*k3)
+# Каждый наклон k_i — короткий отрезок касательной в точке, где он вычислен.
+probe = [(0.0,  y0_,            k1, r'$k_1$', 'C1'),
+         (0.5*h, y0_+0.5*h*k1,  k2, r'$k_2$', 'C2'),
+         (0.5*h, y0_+0.5*h*k2,  k3, r'$k_3$', 'C4'),
+         (1.0*h, y0_+h*k3,      k4, r'$k_4$', 'C5')]
+for ti, yi, ki, lab, col in probe:
+    d = 0.16
+    ax.plot([ti-d, ti+d], [yi-d*ki, yi+d*ki], '-', color=col, lw=2.5)
+    ax.plot([ti], [yi], 'o', color=col, ms=9, zorder=5)
+    ax.annotate(lab, (ti, yi), xytext=(ti-0.02, yi+0.12), color=col, fontsize=20)
+y_euler = y0_ + h*k1
+y_rk4 = y0_ + h/6*(k1 + 2*k2 + 2*k3 + k4)
+ax.plot([0, h], [y0_, y_euler], '--', color='C3', lw=1.6, label=r'шаг Эйлера ($k_1$)')
+ax.plot([0, h], [y0_, y_rk4], 'k-', lw=2.2, label=r'шаг RK4 (усреднение)')
+ax.plot([h], [y_rk4], 'ks', ms=9)
+ax.set_xlim(-0.05, 1.05); ax.set_ylim(0.9, 2.7)
+ax.set_xlabel(r'$t$'); ax.set_ylabel(r'$y$'); ax.legend(loc='upper left', fontsize=16)
+plt.show()
+```
+
+```{python}
+#| label: fig-implicit-idea
+#| fig-cap: "Явный и неявный Эйлер, $\\lambda=1,\\ h=1$, два шага."
+lam = 1.0
+h = 1.0
+tt = np.linspace(0, 3, 400)
+fig, ax = plt.subplots(figsize=(8, 5))
+ax.plot(tt, np.exp(-lam*tt), 'k-', lw=2.5, alpha=0.5, label=r'точное $e^{-\lambda t}$')
+ax.axhline(0, color='0.6', lw=1)
+# явный Эйлер: два шага
+ye = [1.0]
+for _ in range(2): ye.append(ye[-1]*(1 - h*lam))
+te = [0, h, 2*h]
+ax.plot(te, ye, 'o--', color='C3', lw=2, ms=10, label=r'явный ($1-h\lambda$)')
+# неявный Эйлер: два шага
+yi = [1.0]
+for _ in range(2): yi.append(yi[-1]/(1 + h*lam))
+ax.plot(te, yi, 's-', color='C0', lw=2, ms=10, label=r'неявный ($1/(1+h\lambda)$)')
+# подписи значений
+for t_, y_ in zip(te, ye):
+    ax.annotate(f'{y_:.0f}', (t_, y_), xytext=(t_-0.06, y_-0.14), color='C3', fontsize=18)
+for t_, y_ in zip(te[1:], yi[1:]):
+    ax.annotate(f'{y_:.2f}', (t_, y_), xytext=(t_+0.05, y_+0.06), color='C0', fontsize=18)
+ax.set_xlim(-0.1, 3); ax.set_ylim(-0.4, 1.1)
+ax.set_xlabel(r'$t$'); ax.set_ylabel(r'$y$'); ax.legend(loc='upper right', fontsize=15)
+plt.show()
+```
+
+```{python}
+#| label: fig-direction-field
+#| fig-cap: "Поле направлений $y'=f(t,y)$: решение «плывёт» по стрелкам из точки старта."
+def f_demo(t, y): return y - t**2 + 1
+tt = np.linspace(0, 5, 22)
+yy = np.linspace(-1, 6, 20)
+TT, YY = np.meshgrid(tt, yy)
+dY = f_demo(TT, YY); dT = np.ones_like(dY)
+N = np.hypot(dT, dY)
+fig, ax = plt.subplots(figsize=(8, 5))
+ax.quiver(TT, YY, dT/N, dY/N, angles='xy', pivot='mid', color='0.6', width=0.003, scale=30)
+tsol = np.linspace(0, 5, 400)
+for y0d, col in [(0.5, 'C0'), (1.0, 'C1'), (1.8, 'C3')]:
+    sol = solve_ivp(f_demo, [0, 5], [y0d], t_eval=tsol, rtol=1e-9)
+    ax.plot(tsol, sol.y[0], color=col, lw=2, label=rf'$y_0={y0d}$')
+ax.set_xlim(0, 5); ax.set_ylim(-1, 6)
+ax.set_xlabel(r'$t$'); ax.set_ylabel(r'$y$'); ax.legend(loc='upper left', fontsize=18)
+plt.show()
+```
+
+<!-- ============================ ГАРМОНИЧЕСКИЙ СТЕНД ============================ -->
+
+```{python}
+#| label: harmonic-run
+theta0 = 0.3
+n_per = 20                                   # считаем 20 периодов
+t = np.linspace(0, n_per*T0, 4000)
+exact = theta0*np.cos(w0*t)                  # точное решение малых колебаний
+
+sol = {name: fn(rhs_harmonic, [theta0, 0.0], t) for name, fn in INTEGRATORS.items()}
+print(f"theta0 = {theta0} рад, {n_per} периодов, N = {len(t)} шагов")
+for name, Y in sol.items():
+    print(f"{name:16s} max|theta - точное| = {np.max(np.abs(Y[0] - exact)):.2e}")
+```
+
+```{python}
+#| label: fig-harmonic-theta
+#| fig-cap: "Гармонический маятник, $\\theta(t)$: Эйлер раздувает амплитуду, RK4 на точном."
+m = t < 6*T0
+fig, ax = plt.subplots(figsize=(8, 5))
+ax.plot(t[m], exact[m], 'k-', lw=3, alpha=0.4, label=r'точное')
+for name, col in [("Эйлер явный", 'C3'), ("Эйлер симплект.", 'C0'), ("RK4", 'C2')]:
+    ax.plot(t[m], sol[name][0][m], lw=1.6, color=col, label=name)
+ax.set_xlim(0, 6*T0); ax.set_xlabel(r'$t$, с'); ax.set_ylabel(r'$\theta$, рад')
+ax.legend(loc='upper right', fontsize=18)
+plt.show()
+```
+
+```{python}
+#| label: fig-harmonic-error
+#| fig-cap: "Ошибка $\\lvert\\theta_{\\mathrm{числ}}-\\theta_{\\mathrm{точн}}\\rvert$ от времени (лог)."
+fig, ax = plt.subplots(figsize=(8, 5))
+for name, col in [("Эйлер явный", 'C3'), ("Эйлер симплект.", 'C0'),
+                  ("RK2", 'C1'), ("RK4", 'C2'), ("Верле", 'C4')]:
+    err = np.abs(sol[name][0] - exact)
+    ax.semilogy(t/T0, np.maximum(err, 1e-18), lw=1.6, color=col, label=name)
+ax.set_xlim(0, n_per); ax.set_ylim(1e-12, 10)
+ax.set_xlabel(r'время, периодов $t/T_0$'); ax.set_ylabel(r'ошибка $|\theta-\theta_{\mathrm{точн}}|$')
+ax.legend(loc='lower right', fontsize=16, ncol=2)
+plt.show()
+```
+
+```{python}
+#| label: fig-harmonic-energy
+#| fig-cap: "Дрейф энергии $E(t)/E_0-1$: явный Эйлер безудержно накачивает."
+fig, ax = plt.subplots(figsize=(8, 5))
+styles = {"Эйлер явный": ('C3', '-'), "Эйлер симплект.": ('C0', '--'),
+          "RK4": ('C2', ':'), "Верле": ('C4', '-.')}
+for name, (col, ls) in styles.items():
+    E = energy_harmonic(sol[name]); E0 = E[0]
+    ax.plot(t/T0, E/E0 - 1, lw=2.6, color=col, ls=ls, label=name)
+ax.set_xlim(0, n_per); ax.set_ylim(-0.1, 0.6)
+ax.set_xlabel(r'время, периодов $t/T_0$'); ax.set_ylabel(r'$E(t)/E_0-1$')
+ax.legend(loc='upper left', fontsize=18)
+plt.show()
+```
+
+```{python}
+#| label: fig-harmonic-energy-fine
+#| fig-cap: "Энергия без явного Эйлера: симплектики колеблются, RK4 монотонно теряет."
+fig, ax = plt.subplots(figsize=(8, 5))
+for name, (col, ls) in [("Эйлер симплект.", ('C0', '--')),
+                        ("Верле", ('C4', '-.')), ("RK4", ('C2', ':'))]:
+    E = energy_harmonic(sol[name]); E0 = E[0]
+    ax.plot(t/T0, E/E0 - 1, lw=2.6, color=col, ls=ls, label=name)
+ax.axhline(0, color='0.6', lw=1)
+ax.set_xlim(0, n_per)
+ax.set_xlabel(r'время, периодов $t/T_0$'); ax.set_ylabel(r'$E(t)/E_0-1$')
+ax.legend(loc='upper left', fontsize=18)
+plt.show()
+# Числа, а не на глаз: дрейф энергии за 20 периодов + растёт ли он со временем.
+print("дрейф энергии за 20 периодов (гармонический):")
+for name in ("Эйлер явный", "Эйлер симплект.", "RK4"):
+    E = energy_harmonic(sol[name]); d = (E[-1]-E[0])/E[0]
+    mid = len(E)//2
+    d1 = (E[mid]-E[0])/E[0]; d2 = (E[-1]-E[mid])/E[0]
+    kind = "копится монотонно" if abs(d1)>1e-14 and np.sign(d1)==np.sign(d2) and abs(d2)>=0.5*abs(d1) else "колеблется/не растёт"
+    print(f"  {name:16s} dE/E = {d:+.2e}   ({kind})")
+```
+
+```{python}
+#| label: fig-order-loglog
+#| fig-cap: "Ошибка от шага $h$ (лог-лог): наклон $=$ порядок $p$."
+Tend = 5*T0
+Ns = np.array([250, 500, 1000, 2000, 4000, 8000])
+fig, ax = plt.subplots(figsize=(8, 5))
+order_meas = {}
+for name, col, mk in [("Эйлер явный", 'C3', 'o'), ("RK2", 'C1', 's'),
+                      ("Верле", 'C4', 'D'), ("RK4", 'C2', '^')]:
+    hs, errs = [], []
+    for N in Ns:
+        tt = np.linspace(0, Tend, N+1)
+        Y = INTEGRATORS[name](rhs_harmonic, [theta0, 0.0], tt)
+        ex = theta0*np.cos(w0*tt)
+        hs.append(tt[1]-tt[0]); errs.append(np.max(np.abs(Y[0]-ex)))
+    hs, errs = np.array(hs), np.array(errs)
+    p = np.polyfit(np.log(hs), np.log(errs), 1)[0]
+    order_meas[name] = p
+    ax.loglog(hs, errs, marker=mk, ms=8, lw=1.8, color=col,
+              label=rf'{name}  ($p\approx{p:.1f}$)')
+ax.set_xlabel(r'шаг $h$'); ax.set_ylabel(r'ошибка в $t=5T_0$')
+ax.legend(loc='lower right', fontsize=15)
+plt.show()
+print("измеренные наклоны (порядок p):")
+for name, p in order_meas.items():
+    print(f"  {name:16s} p = {p:.2f}")
+```
+
+```{python}
+#| label: fig-convergence-plateau
+#| fig-cap: "Выход на плато: удваиваем $N$, пока ответ не замрёт."
+theta0h = 0.3
+Tend = 5*T0
+t_probe = Tend                                   # момент, в котором сравниваем ответ
+Ns = 2**np.arange(4, 15)                          # 16 ... 16384
+vals = {}
+for name, col, mk in [("Эйлер явный", 'C3', 'o'), ("RK2", 'C1', 's'), ("RK4", 'C2', '^')]:
+    v = []
+    for N in Ns:
+        tt = np.linspace(0, Tend, N+1)
+        v.append(INTEGRATORS[name](rhs_harmonic, [theta0h, 0.0], tt)[0, -1])
+    vals[name] = (col, mk, np.array(v))
+exact_val = theta0h*np.cos(w0*Tend)
+fig, ax = plt.subplots(figsize=(8, 5))
+for name, (col, mk, v) in vals.items():
+    ax.semilogx(Ns, v, marker=mk, ms=7, lw=1.5, color=col, label=name)
+ax.axhline(exact_val, color='k', ls='--', lw=1.2, label=r'точное')
+ax.set_xlabel(r'число шагов $N$'); ax.set_ylabel(r'$\theta(5T_0)$')
+ax.set_ylim(exact_val-0.25, exact_val+0.25)
+ax.legend(loc='lower right', fontsize=16)
+plt.show()
+```
+
+<!-- ============================ АНГАРМОНИЧЕСКИЙ СТЕНД ============================ -->
+
+```{python}
+#| label: anharmonic-reference
+# Аналитики нет. Эталон — solve_ivp с жёстким допуском (сверхточное решение).
+theta0 = np.deg2rad(150)                      # большая амплитуда
+n_per = 10
+# период при этой амплитуде — из эллиптического интеграла (эталон из лекции 2)
+T_big = 4/w0*ellipk(np.sin(theta0/2)**2)
+t = np.linspace(0, n_per*T_big, 6000)
+ref = solve_ivp(rhs_pendulum, [t[0], t[-1]], [theta0, 0.0], t_eval=t,
+                rtol=1e-12, atol=1e-13, method='DOP853')
+Y_ref = ref.y
+print(f"theta0 = 150°,  период T = {T_big:.5f} с  (малых колебаний было {T0:.5f})")
+print(f"отношение T/T0 = {T_big/T0:.4f}")
+```
+
+```{python}
+#| label: fig-anharmonic-period
+#| fig-cap: "Период из траектории совпал с $\\frac{4}{\\omega_0}K(\\sin\\frac{\\theta_0}{2})$ из лекции 2."
+def period_measured(theta0, method='RK45'):
+    ev = lambda t, y: y[1]
+    s = solve_ivp(rhs_pendulum, [0, 4*T0*max(1, theta0/1.0)], [theta0, 0.0],
+                  events=ev, rtol=1e-11, atol=1e-12, max_step=0.01)
+    te = s.t_events[0]; te = te[te > 1e-6]
+    return 2*te[0]
+degs = np.array([10, 30, 60, 90, 120, 150, 170])
+T_meas = np.array([period_measured(np.deg2rad(d)) for d in degs])
+dd = np.linspace(1, 179, 300)
+T_form = np.array([4/w0*ellipk(np.sin(np.deg2rad(d)/2)**2) for d in dd])
+fig, ax = plt.subplots(figsize=(8, 5))
+ax.plot(dd, T_form/T0, 'C0-', lw=2, label=r'$\frac{4}{\omega_0}K(\sin\frac{\theta_0}{2})$ (л.2)')
+ax.plot(degs, T_meas/T0, 'o', color='C3', ms=10, label=r'из траектории')
+ax.axhline(1, color='0.6', ls=':', lw=1)
+ax.set_xlim(0, 180); ax.set_ylim(0.9, 3)
+ax.set_xlabel(r'амплитуда $\theta_0$, градусы'); ax.set_ylabel(r'$T/T_0$')
+ax.legend(loc='upper left', fontsize=18)
+plt.show()
+```
+
+```{python}
+#| label: fig-linear-vs-exact
+#| fig-cap: "Точное решение и линеаризованное $\\theta_0\\cos\\omega_0 t$ при $\\theta_0=60^\\circ$."
+theta0 = np.deg2rad(60)
+Tb = 4/w0*ellipk(np.sin(theta0/2)**2)
+t = np.linspace(0, 3*Tb, 2000)
+num = solve_ivp(rhs_pendulum, [0, t[-1]], [theta0, 0.0], t_eval=t,
+                rtol=1e-12, atol=1e-13, method='DOP853').y[0]
+lin = theta0*np.cos(w0*t)
+fig, ax = plt.subplots(figsize=(8, 5))
+ax.plot(t, np.rad2deg(num), 'k-', lw=2, label=r'точное')
+ax.plot(t, np.rad2deg(lin), '--', color='C3', lw=1.8, label=r'линейное $\theta_0\cos\omega_0 t$')
+ax.set_xlim(0, 3*Tb); ax.set_xlabel(r'$t$, с'); ax.set_ylabel(r'$\theta$, град')
+ax.legend(loc='upper right', fontsize=18)
+plt.show()
+```
+
+```{python}
+#| label: pert-third-harmonic
+# Теория возмущений: theta'' + w0^2 (theta - theta^3/6 + ...) = 0.
+# Член theta^3 от cos^3 = (3cos + cos3)/4 рождает ТРЕТЬЮ гармонику.
+# Ведущая относительная амплитуда 3-й гармоники: A^2/192 (A = theta0 в радианах).
+theta0 = np.deg2rad(60); A = theta0
+Tb = 4/w0*ellipk(np.sin(theta0/2)**2)
+t = np.linspace(0, 60*Tb, 1<<15)
+num = solve_ivp(rhs_pendulum, [0, t[-1]], [A, 0.0], t_eval=t,
+                rtol=1e-12, atol=1e-13, method='DOP853').y[0]
+sig = num - num.mean()
+fr = np.fft.rfftfreq(len(t), t[1]-t[0]); amp = np.abs(np.fft.rfft(sig*np.hanning(len(t))))
+amp /= amp.max()
+f1 = 1/Tb
+a3 = amp[np.argmin(abs(fr - 3*f1))]
+print(f"theta0 = 60°  (A = {A:.4f} рад)")
+print(f"3-я гармоника: измерено {a3:.3e},  теория A^2/192 = {A**2/192:.3e}")
+print(f"5-я гармоника: измерено {amp[np.argmin(abs(fr-5*f1))]:.3e}  (ещё меньше ~A^4)")
+```
+
+```{python}
+#| label: fig-anharmonic-spectrum
+#| fig-cap: "Спектр $\\theta(t)$: нечётные гармоники $f,3f,5f,\\dots$; чётных нет."
+theta0 = np.deg2rad(150)
+Tb = 4/w0*ellipk(np.sin(theta0/2)**2)
+n_per = 40
+t = np.linspace(0, n_per*Tb, 1<<14)          # степень двойки под FFT
+Y = solve_ivp(rhs_pendulum, [t[0], t[-1]], [theta0, 0.0], t_eval=t,
+              rtol=1e-12, atol=1e-13, method='DOP853').y
+sig = Y[0] - Y[0].mean()
+freq = np.fft.rfftfreq(len(t), t[1]-t[0])
+amp = np.abs(np.fft.rfft(sig*np.hanning(len(t))))
+amp /= amp.max()
+f1 = 1/Tb
+fig, ax = plt.subplots(figsize=(8, 5))
+ax.semilogy(freq/f1, np.maximum(amp, 1e-6), lw=1.5)
+for k in (1, 3, 5, 7):
+    ax.axvline(k, color='C3', ls=':', lw=1)
+    ax.annotate(rf'${k}f$', (k, 1.3), color='C3', fontsize=20, ha='center')
+ax.set_xlim(0, 8); ax.set_ylim(1e-5, 3)
+ax.set_xlabel(r'частота $f/f_1$'); ax.set_ylabel(r'амплитуда (норм.)')
+plt.show()
+```
+
+```{python}
+#| label: fig-anharmonic-energy
+#| fig-cap: "Большая амплитуда: Эйлер накачивает энергию, Верле держит."
+theta0 = np.deg2rad(150)
+Tb = 4/w0*ellipk(np.sin(theta0/2)**2)
+t = np.linspace(0, 8*Tb, 4000)
+fig, ax = plt.subplots(figsize=(8, 5))
+for name, col in [("Эйлер явный", 'C3'), ("Эйлер симплект.", 'C0'), ("Верле", 'C4')]:
+    Y = INTEGRATORS[name](rhs_pendulum, [theta0, 0.0], t)
+    E = energy(Y)
+    ax.plot(t/Tb, E/E[0] - 1, lw=1.6, color=col, label=name)
+ax.axhline(0, color='0.6', ls=':', lw=1)
+ax.set_xlim(0, 8); ax.set_ylim(-0.2, 1.0)
+ax.set_xlabel(r'время, периодов'); ax.set_ylabel(r'$E/E_0 - 1$')
+ax.legend(loc='upper left', fontsize=18)
+plt.show()
+```
+
+<!-- ============================ ТЕОРИЯ: УСТОЙЧИВОСТЬ ============================ -->
+
+```{python}
+#| label: fig-stability-region
+#| fig-cap: "Области устойчивости $\\lvert R(h\\lambda)\\rvert\\le1$ на плоскости $z=h\\lambda$."
+xre = np.linspace(-4, 4, 400); yim = np.linspace(-4, 4, 400)
+Re, Im = np.meshgrid(xre, yim); Z = Re + 1j*Im
+R_euler = np.abs(1 + Z)
+R_impl = np.abs(1/(1 - Z))
+R_rk4 = np.abs(1 + Z + Z**2/2 + Z**3/6 + Z**4/24)
+fig, axes = plt.subplots(1, 3, figsize=(13, 4.3))
+for ax, R, title in [(axes[0], R_euler, r'явный Эйлер'),
+                     (axes[1], R_rk4, r'RK4'),
+                     (axes[2], R_impl, r'неявный Эйлер')]:
+    ax.contourf(Re, Im, R <= 1, levels=[0.5, 1.5], colors=['C0'], alpha=0.5)
+    ax.contour(Re, Im, R, levels=[1], colors='k', linewidths=1.5)
+    ax.axhline(0, color='0.6', lw=0.8); ax.axvline(0, color='0.6', lw=0.8)
+    ax.set_title(title, fontsize=22); ax.set_xlabel(r'$\mathrm{Re}\,h\lambda$', fontsize=20)
+    ax.set_aspect('equal'); ax.set_xlim(-4, 4); ax.set_ylim(-4, 4)
+axes[0].set_ylabel(r'$\mathrm{Im}\,h\lambda$', fontsize=20)
+plt.tight_layout()
+plt.show()
+```
+
+```{python}
+#| label: observed-order-anharmonic
+# Порядок БЕЗ аналитики: по трём вложенным сеткам, как правило Рунге из лекции 2.
+# Меру берём как решение в конце ПОЛОВИНЫ периода (поворот) — там нет фазового
+# сноса, который искажает оценку, если смотреть мгновенное theta(t) в фикс. момент.
+theta0 = np.deg2rad(90); Tb = 4/w0*ellipk(np.sin(theta0/2)**2)
+t_meas = Tb/2                              # момент измерения: нижняя точка (омега максимальна)
+print("наблюдаемый порядок по трём сеткам (ангармонический, без точного ответа):")
+# Сетки подобраны так, чтобы разности Q_2h-Q_h ещё не упёрлись в машинную точность:
+# высокий порядок RK4 «съедает» ошибку быстрее, поэтому для него берём более грубые N.
+grids = {"Эйлер явный": (2000, 4000, 8000, 16000), "RK2": (2000, 4000, 8000, 16000),
+         "Верле": (2000, 4000, 8000, 16000), "RK4": (250, 500, 1000, 2000)}
+for name in ("Эйлер явный", "RK2", "Верле", "RK4"):
+    vals = []
+    for N in grids[name]:
+        t = np.linspace(0, t_meas, N+1)
+        vals.append(INTEGRATORS[name](rhs_pendulum, [theta0, 0.0], t)[1, -1])  # omega в узле
+    p1 = np.log2(abs((vals[0]-vals[1])/(vals[1]-vals[2])))
+    p2 = np.log2(abs((vals[1]-vals[2])/(vals[2]-vals[3])))
+    print(f"  {name:16s} p = {p1:.2f}, {p2:.2f}")
+```
+
+<!-- ============================ КРАЕВАЯ ЗАДАЧА ============================ -->
+
+```{python}
+#| label: bvp-shooting
+# Краевая задача: провисающая цепочка/струна y''=f, но возьмём физичный маятниковый BVP:
+# бросок под тяжестью — найти начальную скорость, чтобы попасть в цель.
+# Уравнение: y'' = -g (постоянная), y(0)=0, y(T_fly)=0, ищем v0. (аналитика известна: v0=g T/2)
+# Демонстрируем МЕТОД СТРЕЛЬБЫ как сведение краевой задачи к задаче о КОРНЕ (мост к лекции 2).
+g_fall, T_fly, y_target = 9.81, 2.0, 0.0
+
+def shoot(v0):
+    """Выстрелили с v0, вернули промах по высоте в момент T_fly."""
+    def rhs(t, y): return [y[1], -g_fall]
+    s = solve_ivp(rhs, [0, T_fly], [0.0, v0], t_eval=[T_fly], rtol=1e-10, atol=1e-12)
+    return s.y[0, -1] - y_target
+
+v0 = brentq(shoot, 0.1, 50.0, xtol=1e-12)      # корень промаха = нужная скорость
+print(f"метод стрельбы: v0 = {v0:.10f} м/с   (аналитика g T/2 = {g_fall*T_fly/2:.10f})")
+print(f"промах при найденном v0: {shoot(v0):.2e} м")
+```
+
+```{python}
+#| label: fig-bvp-shooting
+#| fig-cap: "Метод стрельбы: подбираем $v_0$, чтобы попасть в цель — это поиск корня."
+def traj(v0):
+    def rhs(t, y): return [y[1], -g_fall]
+    tt = np.linspace(0, T_fly, 200)
+    return tt, solve_ivp(rhs, [0, T_fly], [0.0, v0], t_eval=tt).y[0]
+fig, ax = plt.subplots(figsize=(8, 5))
+for v in (4, 7, 13, 16):
+    tt, yy = traj(v); ax.plot(tt, yy, color='0.6', lw=1.2)
+tt, yy = traj(v0); ax.plot(tt, yy, color='C3', lw=2.5, label=rf'$v_0^\ast={v0:.2f}$')
+ax.plot([0, T_fly], [0, 0], 'ko', ms=10)
+ax.set_xlabel(r'$t$, с'); ax.set_ylabel(r'$y$, м'); ax.legend(loc='upper right', fontsize=20)
+plt.show()
+```
+
+```{python}
+#| label: bvp-finite-diff
+# Тот же BVP конечными разностями: y'' = -g на сетке -> трёхдиагональная СЛАУ.
+# (y_{i-1} - 2 y_i + y_{i+1})/h^2 = -g, с y_0 = y_N = 0.
+N = 50
+x = np.linspace(0, T_fly, N+1); h = x[1]-x[0]
+# внутренние узлы 1..N-1
+main = -2*np.ones(N-1); off = np.ones(N-2)
+A = (np.diag(main) + np.diag(off, 1) + np.diag(off, -1)) / h**2
+b = -g_fall*np.ones(N-1)
+y_in = np.linalg.solve(A, b)
+y_fd = np.concatenate([[0], y_in, [0]])
+y_exact = v0*x - 0.5*g_fall*x**2
+print(f"конечные разности: max|y_fd - точное| = {np.max(np.abs(y_fd - y_exact)):.2e}")
+```
+
+<!-- ============================ ПОДВОХИ ============================ -->
+
+```{python}
+#| label: fig-stiff-mechanism
+#| fig-cap: "Затухание $y'=-\\lambda y$: при $h\\lambda>2$ явный Эйлер раскачивается в разнос."
+lam = 1.0
+y0_ = 1.0
+tt = np.linspace(0, 8, 400)
+fig, ax = plt.subplots(figsize=(8, 5))
+ax.plot(tt, y0_*np.exp(-lam*tt), 'k-', lw=2.5, label=r'точное $e^{-\lambda t}$')
+ax.axhline(0, color='0.6', lw=1)
+for h, col, lab in [(0.5, 'C0', r'$h\lambda=0.5$: ок'),
+                    (2.5, 'C3', r'$h\lambda=2.5$: взрыв')]:
+    N = int(8/h)
+    ts = np.arange(N+1)*h
+    ys = [y0_]
+    for _ in range(N): ys.append(ys[-1]*(1 - h*lam))
+    ax.plot(ts, ys, 'o-', color=col, lw=1.6, ms=6, label=lab)
+ax.set_xlim(0, 8); ax.set_ylim(-6, 6)
+ax.set_xlabel(r'$t$'); ax.set_ylabel(r'$y$'); ax.legend(loc='upper right', fontsize=16)
+plt.show()
+```
+
+```{python}
+#| label: stiff-demo
+# ЖЁСТКАЯ СИСТЕМА: две сильно разные шкалы времени в одной задаче.
+# Маятник с сильным трением: y1 = theta (медленная), y2 = omega (быстро затухает).
+#   theta' = omega
+#   omega' = -(g/L) sin theta - gamma omega      (gamma велико)
+# Собственные числа якобиана: быстрая мода ~ -gamma, медленная ~ -(g/L)/gamma.
+# Отношение шкал ~ gamma^2 -> жёсткость. Явный шаг ограничен БЫСТРОЙ модой (h < 2/gamma),
+# хотя интересна МЕДЛЕННАЯ, живущая в gamma^2 раз дольше. Отсюда абсурдное число шагов.
+gamma = 50.0
+def rhs_damped(t, y):
+    th, om = y
+    return np.array([om, -(g/L)*np.sin(th) - gamma*om])
+
+theta0, t_end = 1.0, 2.0
+h_crit = 2/gamma                                 # граница устойчивости явного Эйлера по быстрой моде
+print(f"gamma = {gamma}:  быстрая мода затухает за ~1/gamma = {1/gamma:.3f} с,")
+print(f"               медленная живёт ~gamma*L/g = {gamma*L/g:.1f} с  -> две шкалы")
+print(f"явному Эйлеру нужен шаг h < 2/gamma = {h_crit:.3f} с, иначе взрыв:")
+for N in (40, 100, 300):
+    t = np.linspace(0, t_end, N+1); h = t[1]-t[0]
+    Y = euler_explicit(rhs_damped, [theta0, 0.0], t)
+    blew = np.any(~np.isfinite(Y)) or np.max(np.abs(Y[0])) > 10
+    print(f"  N={N:4d}, h={h:.3f} ({'>' if h>h_crit else '<'} {h_crit:.3f}):  "
+          f"{'ВЗОРВАЛСЯ' if blew else f'ок, theta(end)={Y[0,-1]:+.4f}'}")
+s = solve_ivp(rhs_damped, [0, t_end], [theta0, 0.0], method='Radau', rtol=1e-6)
+print(f"неявный (Radau): {s.y[0,-1]:+.6f} за {s.t.size} шагов — большой шаг не страшен")
+```
+
+```{python}
+#| label: fig-stiff
+#| fig-cap: "Жёсткий маятник: явный Эйлер разваливается, неявный с тем же шагом держится."
+theta0, t_end = 1.0, 2.0
+t_fine = np.linspace(0, t_end, 2000)
+ref = solve_ivp(rhs_damped, [0, t_end], [theta0, 0.0], t_eval=t_fine, rtol=1e-10).y[0]
+t_coarse = np.linspace(0, t_end, 40)             # h ~ 0.051 > 2/gamma = 0.04 -> явный взорвётся
+Y_bad = euler_explicit(rhs_damped, [theta0, 0.0], t_coarse)
+s_imp = solve_ivp(rhs_damped, [0, t_end], [theta0, 0.0], method='Radau',
+                  t_eval=t_coarse, rtol=1e-6)
+fig, ax = plt.subplots(figsize=(8, 5))
+ax.plot(t_fine, ref, 'k-', lw=2.2, label=r'точное')
+ax.plot(t_coarse, np.clip(Y_bad[0], -3, 3), 'o-', color='C3', lw=1.3, ms=5,
+        label=r'явный Эйлер (тот же шаг)')
+ax.plot(t_coarse, s_imp.y[0], 's-', color='C0', lw=1.3, ms=5,
+        label=r'неявный (тот же шаг)')
+ax.set_xlim(0, t_end); ax.set_ylim(-3, 3)
+ax.set_xlabel(r'$t$, с'); ax.set_ylabel(r'$\theta$'); ax.legend(loc='lower right', fontsize=16)
+plt.show()
+```
+
+```{python}
+#| label: fig-event-naive
+#| fig-cap: "Наивный удар: проверка только в узлах — точки залезают за стену."
+theta_wall = np.deg2rad(40)
+def naive_wall(theta0, om0, t_end, N):
+    """Фиксированный шаг + разворот скорости, замеченный ТОЛЬКО в узле сетки."""
+    t = np.linspace(0, t_end, N+1); h = t[1]-t[0]
+    th, om = theta0, om0; TH = [th]
+    for _ in range(N):
+        th = th + h*om
+        om = om + h*(-(g/L)*np.sin(th))
+        if th > theta_wall:                 # удар замечаем поздно — уже за стеной
+            om = -abs(om)
+        TH.append(th)
+    return t, np.array(TH)
+fig, ax = plt.subplots(figsize=(8, 5))
+ax.axhspan(np.rad2deg(theta_wall), 90, color='0.85', zorder=0)
+ax.axhline(np.rad2deg(theta_wall), color='k', ls='--', lw=1.5, label=r'стена $\theta_{\max}$')
+for N, col in [(60, 'C3'), (240, 'C1')]:
+    t, TH = naive_wall(0.0, 3.0, 2.0, N)
+    ax.plot(t, np.rad2deg(TH), 'o-', color=col, lw=1.2, ms=4, label=rf'$N={N}$')
+ax.annotate('точки за стеной', (0.55, 55), color='C3', fontsize=18)
+ax.set_xlim(0, 2.0); ax.set_ylim(-60, 70)
+ax.set_xlabel(r'$t$, с'); ax.set_ylabel(r'$\theta$, град'); ax.legend(loc='lower right', fontsize=15)
+plt.show()
+```
+
+```{python}
+#| label: fig-event-wall
+#| fig-cap: "Удар через события: счёт останавливается точно на стене, скорость разворачивается."
+theta_wall = np.deg2rad(40)
+def hit(t, y): return y[0] - theta_wall
+hit.terminal = True; hit.direction = 1
+theta0, om0 = 0.0, 3.0
+segs_t, segs_th = [], []
+t_cur, y_cur, t_end = 0.0, [theta0, om0], 6.0
+for _ in range(30):
+    s = solve_ivp(rhs_pendulum, [t_cur, t_end], y_cur, events=hit,
+                  max_step=0.01, rtol=1e-9, dense_output=True)
+    segs_t.append(s.t); segs_th.append(s.y[0])
+    if s.t_events[0].size == 0: break
+    t_cur = s.t[-1]; y_cur = [s.y[0, -1], -s.y[1, -1]]   # удар: отражаем скорость
+fig, ax = plt.subplots(figsize=(8, 5))
+for st, sth in zip(segs_t, segs_th):
+    ax.plot(st, np.rad2deg(sth), color='C0', lw=1.8)
+ax.axhline(np.rad2deg(theta_wall), color='k', ls='--', lw=1.5, label=r'стена')
+ax.set_xlim(0, t_end); ax.set_ylim(-60, 50)
+ax.set_xlabel(r'$t$, с'); ax.set_ylabel(r'$\theta$, град')
+ax.legend(loc='lower right', fontsize=18)
+plt.show()
+```
+
+```{python}
+#| label: fig-adaptive-step
+#| fig-cap: "Адаптивный RK45: шаг $h(t)$ сам сгущается в быстрых местах."
+theta0 = np.deg2rad(179)                      # почти верхняя точка
+s = solve_ivp(rhs_pendulum, [0, 3*T0], [theta0, 0.0], rtol=1e-8, atol=1e-10, dense_output=True)
+dt = np.diff(s.t)
+fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(8, 5.2), sharex=True,
+                               gridspec_kw={'height_ratios': [2, 1]})
+ax1.plot(s.t, np.rad2deg(s.y[0]), lw=1.8)
+ax1.set_ylabel(r'$\theta$, град')
+ax2.semilogy(s.t[:-1], dt, '.', ms=4, color='C3')
+ax2.set_ylabel(r'шаг $h(t)$')
+# убираем все тики и подписи по y (на лог-оси они слипаются) — важен ПРОФИЛЬ, не числа
+ax2.set_yticks([]); ax2.minorticks_off()
+ax2.set_xlabel(r'$t$, с')
+ax1.set_xlim(0, 3*T0)
+plt.tight_layout()
+plt.show()
+```
+
+```{python}
+#| label: timing-table
+# Цена: число вызовов f и время. Оборачиваем правую часть счётчиком (как в лекции 2).
+class Counted:
+    def __init__(self, func): self.func, self.n = func, 0
+    def __call__(self, t, y): self.n += 1; return self.func(t, y)
+
+theta0 = np.deg2rad(150); Tb = 4/w0*ellipk(np.sin(theta0/2)**2)
+t_end = 10*Tb                                    # 10 периодов
+ref = solve_ivp(rhs_pendulum, [0, t_end], [theta0, 0.0],
+                rtol=1e-12, atol=1e-13, t_eval=[t_end], method='DOP853').y[0, -1]
+
+# Честное сравнение: ОДИН бюджет сетки для всех методов (N=4000 шагов) —
+# смотрим, какую точность каждый выдаёт за одинаковую цену и сколько стоит по времени.
+N = 4000
+t = np.linspace(0, t_end, N+1)
+rows = []
+for name in ("Эйлер явный", "RK2", "Верле", "RK4"):
+    C = Counted(rhs_pendulum)
+    err = abs(INTEGRATORS[name](C, [theta0, 0.0], t)[0, -1] - ref)
+    t_us = time_us(lambda: INTEGRATORS[name](rhs_pendulum, [theta0, 0.0], t))
+    rows.append([name, C.n, f"{err:.1e}", f"{t_us:.0f}"])
+# адаптивный RK45: сам выбирает шаги под допуск 1e-8 (без заданной сетки)
+C = Counted(rhs_pendulum)
+s = solve_ivp(C, [0, t_end], [theta0, 0.0], rtol=1e-8, atol=1e-10)
+t_us_rk45 = time_us(lambda: solve_ivp(rhs_pendulum, [0, t_end], [theta0, 0.0],
+                                      rtol=1e-8, atol=1e-10))
+rows.append(["RK45 (solve_ivp)", C.n, f"{abs(s.y[0,-1]-ref):.1e}", f"{t_us_rk45:.0f}"])
+md_table(["метод", "вызовов $f$", "ошибка (бюджет $N{=}4000$)", "время, мкс"], rows)
+print(f"эталон theta(10T) = {ref:+.10f}")
+```

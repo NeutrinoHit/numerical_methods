@@ -1,0 +1,1330 @@
+---
+title: "Диффузия и случайные силы — код к лекции 7"
+subtitle: "Численные методы для физиков"
+lang: ru
+jupyter: python3
+fig-dpi: 160
+format:
+  html:
+    page-layout: article
+    body-classes: notebook-page
+    toc: true
+    number-sections: true
+execute:
+  echo: true
+---
+
+Как меняется весь температурный профиль после выключения нагрева? Для однородного стержня вычислим точное решение и время, когда в центре останется половина начального избытка температуры. Проверим на этом опыте три разностные схемы. Затем рассчитаем остывание пластины и вернёмся к случайному блужданию из первой лекции.
+
+[Скачать ноутбук Jupyter](07_heat_equation.ipynb). Выполняйте ячейки сверху вниз. Нужны NumPy, SciPy, Matplotlib и Jupyter.
+
+## Рабочая среда
+
+```{python}
+#| label: setup
+import platform
+from html import escape
+
+import matplotlib
+import matplotlib.pyplot as plt
+import numpy as np
+import scipy
+from IPython.display import HTML, display
+from scipy.integrate import solve_ivp
+from scipy.optimize import brentq
+from scipy.sparse import diags
+
+print(f"Python {platform.python_version()}, NumPy {np.__version__}, "
+      f"SciPy {scipy.__version__}, Matplotlib {matplotlib.__version__}")
+
+plt.rcParams.update({
+    'figure.figsize': (6.4, 3.9), 'figure.constrained_layout.use': True,
+    'font.family': 'DejaVu Sans', 'font.size': 13, 'legend.fontsize': 10,
+    'axes.spines.top': False, 'axes.spines.right': False, 'lines.linewidth': 2,
+    'figure.facecolor': 'white', 'axes.facecolor': 'white', 'text.usetex': False,
+})
+blue, red, green, ink = '#2166ac', '#b64a19', '#167365', '#252832'
+
+
+def show_table(headers, rows):
+    """Таблица, одинаково читаемая в Jupyter и на слайде."""
+    head = ''.join(f'<th>{escape(str(value))}</th>' for value in headers)
+    body = ''.join('<tr>' + ''.join(f'<td>{escape(str(value))}</td>' for value in row)
+                   + '</tr>' for row in rows)
+    display(HTML(f'<table><thead><tr>{head}</tr></thead><tbody>{body}</tbody></table>'))
+```
+
+## Остывание стержня
+
+$X$ измеряем вдоль оси в метрах от левого торца, $t$ — в секундах от выключения нагревателя. Торцы при температуре $T_b$. Для вычислений удобно вычесть её один раз и считать избыток $u(X,t)=T(X,t)-T_b$ в кельвинах. На метровом стержне в момент выключения $u(L/2,0)=40$ К.
+
+```{python}
+#| label: rod-units
+length, alpha, delta_T = 1.0, 1.0e-4, 40.0  # м, м²/с, К
+
+
+def initial_profile(x):
+    return delta_T * np.sin(np.pi * np.asarray(x) / length) ** 3
+```
+
+Боковая поверхность теплоизолирована. Начальный нагрев и условия на торцах одинаковы по сечению, поэтому температуру каждой точки сечения задаёт одно значение $T(X,t)$.
+
+```{python}
+#| label: diagram-tools
+from matplotlib.colors import LinearSegmentedColormap
+from matplotlib.patches import Circle, Rectangle
+
+thermal = LinearSegmentedColormap.from_list(
+    "rod_heat", ["#bfdeeb", "#f7dca6", "#f09755", "#b9452b"]
+)
+plot_x = np.linspace(0, length, 401)
+
+
+def arrow(ax, start, end, color=ink, width=2):
+    ax.annotate(
+        "",
+        xy=end,
+        xytext=start,
+        arrowprops=dict(
+            arrowstyle="-|>", lw=width, color=color, mutation_scale=14, shrinkA=1, shrinkB=1
+        ),
+    )
+
+
+def rod_strip(ax, bottom, height):
+    heat = np.sin(np.pi * plot_x) ** 3
+    ax.imshow(
+        heat[None, :],
+        extent=(0, 1, bottom, bottom + height),
+        aspect="auto",
+        cmap=thermal,
+        vmin=0,
+        vmax=1,
+        interpolation="bilinear",
+    )
+    ax.add_patch(Rectangle((0, bottom), 1, height, facecolor="none", ec=ink, lw=1.2))
+```
+
+```{python}
+#| label: fig-rod-apparatus
+#| fig-cap: 'Термостаты держат торцы при одной температуре. После выключения нагревателя тепло уходит из середины в обе стороны.'
+#| fig-alt: 'На схеме метрового стержня видны горячая середина, два холодных торца и стрелки теплового потока.'
+fig, ax = plt.subplots(figsize=(6.3, 3.2))
+rod_strip(ax, 0.39, 0.18)
+for xx in (-0.065, 1):
+    ax.add_patch(Rectangle((xx, 0.29), 0.065, 0.38, fc="#86b7d0", ec=blue, lw=1.4))
+for xx in (0.03, 0.97):
+    ax.text(xx, 0.19, r"Торец $T_b$", ha="center", color=blue)
+ax.plot([0.5, 0.5], [0.50, 0.80], color=ink, lw=1.3)
+ax.scatter([0.5], [0.50], s=45, c="white", edgecolors=ink, zorder=5)
+ax.text(0.5, 0.86, "Горячая середина", ha="center", color=ink, weight="bold")
+arrow(ax, (0.40, 0.68), (0.18, 0.68), red)
+arrow(ax, (0.60, 0.68), (0.82, 0.68), red)
+ax.annotate("", xy=(0, 0.02), xytext=(1, 0.02), arrowprops={"arrowstyle": "<->", "color": ink})
+ax.text(0.5, 0.045, "1 м", ha="center")
+ax.set(xlim=(-0.13, 1.13), ylim=(-0.05, 1))
+ax.axis("off")
+plt.show()
+```
+
+```{python}
+#| label: fig-cross-sections
+#| fig-cap: 'Поперечные срезы показаны в увеличении. Внутри каждого среза температура одинакова.'
+#| fig-alt: 'Ось X направлена от левого торца к правому. Три диска равномерно окрашены. Цвет диска меняется с положением вдоль стержня.'
+fig, ax = plt.subplots(figsize=(6.1, 3.25))
+rod_strip(ax, 0.37, 0.075)
+for location, label in [(0.15, "0,15 м"), (0.35, "0,35 м"), (0.5, "0,50 м")]:
+    display_x = {0.15: 0.11, 0.35: 0.43, 0.5: 0.76}[location]
+    ax.plot([location, display_x], [0.365, 0.245], color="#79909c", lw=1.25)
+    ax.add_patch(
+        Circle((display_x, 0.16), 0.08, fc=thermal(np.sin(np.pi * location) ** 3), ec=ink)
+    )
+    ax.text(display_x, 0.024, label, ha="center")
+ax.text(0.5, 0.49, "Боковая поверхность теплоизолирована", ha="center", color=ink)
+arrow(ax, (0.0, 0.62), (1.0, 0.62), ink, width=1.6)
+ax.text(0.0, 0.65, "0", ha="center", color=ink)
+ax.text(1.02, 0.62, "X", va="center", ha="left", color=ink, weight="bold")
+ax.set(xlim=(-0.08, 1.10), ylim=(-0.025, 0.73), aspect="equal")
+ax.axis("off")
+plt.show()
+```
+
+### От потока тепла к уравнению для температуры
+
+Закон Фурье $J=-\kappa\,\partial T/\partial X$ связывает плотность теплового потока $J$ с наклоном профиля. Положительное направление потока совпадает с направлением оси $X$. Для участка длины $\Delta X$ и сечения $A$ баланс мощности имеет вид
+
+$$\rho cA\Delta X\frac{d\bar T}{dt}=A\,[J(X,t)-J(X+\Delta X,t)].$$
+
+Здесь $\rho$ — плотность, $c$ — удельная теплоёмкость, $\bar T$ — средняя температура участка. Деление на $A\Delta X$ и предел $\Delta X\to0$ превращают разность потоков в производную. Подстановка закона Фурье при постоянной $\kappa$ даёт
+
+$$\rho c\frac{\partial T}{\partial t}=-\frac{\partial J}{\partial X}
+=\frac{\partial}{\partial X}\left(\kappa\frac{\partial T}{\partial X}\right)
+=\kappa\frac{\partial^2T}{\partial X^2}.$$
+
+```{python}
+#| label: fig-fourier-flux
+#| fig-cap: 'Слева и справа от максимума поток направлен вниз по температурному профилю.'
+#| fig-alt: 'Слева от центра касательная имеет положительный наклон и стрелка смотрит влево. Справа направления противоположны.'
+fig, ax = plt.subplots()
+ax.plot(plot_x, initial_profile(plot_x), color=ink)
+for xx, sign in [(0.3, -1), (0.7, 1)]:
+    yy = delta_T * np.sin(np.pi * xx) ** 3
+    slope = 3 * delta_T * np.pi * np.sin(np.pi * xx) ** 2 * np.cos(np.pi * xx)
+    span = np.array([-0.07, 0.07])
+    ax.plot(xx + span, yy + slope * span, color=red, lw=3)
+    arrow(ax, (xx, yy), (xx + 0.17 * sign, yy), blue)
+    ax.text(
+        xx + 0.1 * sign, yy + 2.7, "J < 0" if sign < 0 else "J > 0", ha="center", color=blue
+    )
+ax.set(xlabel="Координата X, м", ylabel="Избыток температуры, К", xlim=(0, 1), ylim=(0, 44))
+plt.show()
+```
+
+```{python}
+#| label: fig-control-volume
+#| fig-cap: 'Участок вокруг максимума теряет энергию через обе грани. Положительное направление потока выбрано вправо.'
+#| fig-alt: 'Выделен малый участок стержня. Из него расходятся влево и вправо две стрелки потока.'
+fig, ax = plt.subplots(figsize=(6.1, 3.1))
+rod_strip(ax, 0.37, 0.22)
+for xx in [0.39, 0.61]:
+    ax.plot([xx, xx], [0.28, 0.70], "--", color=ink, lw=1)
+ax.add_patch(Rectangle((0.39, 0.37), 0.22, 0.22, ec=ink, fc="none", lw=2))
+arrow(ax, (0.39, 0.48), (0.14, 0.48), ink)
+arrow(ax, (0.61, 0.48), (0.86, 0.48), ink)
+ax.text(0.22, 0.68, r"$J_{\rm L}<0$", ha="center")
+ax.text(0.78, 0.68, r"$J_{\rm R}>0$", ha="center")
+ax.annotate("", xy=(0.39, 0.22), xytext=(0.61, 0.22), arrowprops={"arrowstyle": "<->"})
+ax.text(0.5, 0.10, r"$\Delta X$", ha="center")
+arrow(ax, (0.76, 0.12), (0.94, 0.12))
+ax.text(0.98, 0.12, "X", va="center")
+ax.set(xlim=(-0.04, 1.05), ylim=(0, 0.91))
+ax.axis("off")
+plt.show()
+```
+
+Нужны весь начальный профиль $T(X,0)$ и две функции времени для торцов. У наших термостатов $T(0,t)=T(L,t)=T_b$. Значение $\partial T/\partial t$ внутри стержня уже задаёт уравнение. У двух разных профилей с одинаковым максимумом соседние точки имеют разную температуру, поэтому и максимум остывает по-разному.
+
+```{python}
+#| label: fig-initial-data
+#| fig-cap: 'Одно начальное поле и два граничных условия для всего последующего времени.'
+#| fig-alt: 'На диаграмме координата–время цветная нижняя сторона задаёт начальные температуры, две боковые стороны задают температуру торцов.'
+fig, ax = plt.subplots(figsize=(6.1, 3.8))
+ax.add_patch(Rectangle((0, 0), 1, 1, fc="#f2f6f7", ec="none"))
+ax.imshow(
+    initial_profile(plot_x)[None, :] / delta_T,
+    extent=(0, 1, -0.035, 0.035),
+    aspect="auto",
+    cmap=thermal,
+    vmin=0,
+    vmax=1,
+    zorder=3,
+)
+for xx in [0, 1]:
+    ax.plot([xx, xx], [0, 1], color=blue, lw=5, solid_capstyle="butt")
+ax.text(0.5, 0.45, "Поле, которое\nпредстоит найти", ha="center", va="center", color=ink)
+ax.text(0.5, 0.09, "Начальный профиль", ha="center")
+for xx in [0.07, 0.93]:
+    ax.text(xx, 0.68, r"$T_b$", ha="center", color=blue)
+ax.set(
+    xlabel="Положение X вдоль стержня",
+    ylabel="Время t с начала опыта",
+    xticks=[0, 1],
+    xticklabels=["0", "L"],
+    yticks=[0],
+    xlim=(-0.07, 1.07),
+    ylim=(-0.04, 1.06),
+)
+plt.show()
+```
+
+```{python}
+#| label: fig-same-center
+#| fig-cap: 'Одинаковое начальное показание в центре при двух разных распределениях тепла.'
+#| fig-alt: 'Профиль синус в кубе уже синуса первой степени. Обе кривые имеют высоту 40 К в центре.'
+fig, ax = plt.subplots()
+for power, color, line in [(1, blue, "--"), (3, red, "-")]:
+    ax.plot(
+        plot_x,
+        delta_T * np.sin(np.pi * plot_x) ** power,
+        line,
+        color=color,
+        label=r"$\sin(\pi X/L)$" if power == 1 else r"$\sin^3(\pi X/L)$",
+    )
+ax.scatter([0.5], [delta_T], color=ink, zorder=3)
+ax.set(xlabel="Положение X, м", ylabel="Избыток температуры, К", xlim=(0, 1), ylim=(0, 44))
+ax.legend()
+plt.show()
+```
+
+### Точное решение через функцию Грина
+
+Начальный профиль можно мысленно разбить на точечные нагревы и сложить их отклики. Пусть $\xi$ — место нагрева, $X$ — место наблюдения. При $\alpha=\kappa/(\rho c)$ отклик на начальный импульс единичной площади удовлетворяет
+
+$$\frac{\partial G}{\partial t}=\alpha\frac{\partial^2G}{\partial X^2},\qquad
+G(0,\xi,t)=G(L,\xi,t)=0,\qquad G(X,\xi,0)=\delta(X-\xi).$$
+
+Эквивалентная запись для отклика, равного нулю до включения импульса, имеет вид
+
+$$\frac{\partial G}{\partial t}-\alpha\frac{\partial^2G}{\partial X^2}=\delta(X-\xi)\,\delta(t).$$
+
+Интегрирование через $t=0$ даёт указанное выше начальное условие. После импульса правая часть равна нулю. Чтобы найти $G$, поищем пространственную форму, у которой под действием уравнения меняется только амплитуда. На двух холодных торцах подходят $\sin(k\pi X/L)$, $k=1,2,\ldots$ Их вторая производная возвращает ту же синусоиду с множителем $-(k\pi/L)^2$. Амплитуда тогда убывает в $\exp[-\alpha(k\pi/L)^2t]$ раз.
+
+```{python}
+#| label: fig-rod-modes
+#| fig-cap: 'На отрезке помещаются одна, две или три полуволны. Знак обозначает отклонение от фона.'
+#| fig-alt: 'Три синусоиды показаны на отдельных строках. У всех нулевые значения на концах.'
+fig, axes = plt.subplots(3, 1, figsize=(6.3, 3.65), sharex=True)
+for k, ax, color in zip([1, 2, 3], axes, [blue, green, red]):
+    shape = np.sin(k * np.pi * plot_x / length)
+    ax.axhline(0, color="#9dabb1", lw=0.8)
+    ax.plot(plot_x, shape, color=color)
+    ax.fill_between(plot_x, 0, shape, color=color, alpha=0.12)
+    ax.set(yticks=[], ylabel=f"k = {k}", ylim=(-1.2, 1.2), xlim=(0, 1))
+    ax.spines[["left", "bottom"]].set_visible(False)
+axes[-1].set(xlabel="Положение X, м", xticks=[0, 0.5, 1])
+plt.show()
+```
+
+Ортогональность синусов и $\int_0^L\sin^2(k\pi X/L)\,dX=L/2$ дают коэффициент точечного нагрева $(2/L)\sin(k\pi\xi/L)$ в каждой моде. Собираем отклик и интегрируем его по начальному профилю
+
+$$G(X,\xi,t)=\frac{2}{L}\sum_{k=1}^{\infty}
+\sin\frac{k\pi X}{L}\sin\frac{k\pi\xi}{L}
+\exp[-\alpha(k\pi/L)^2t],\qquad
+u(X,t)=\int_0^L G(X,\xi,t)u(\xi,0)\,d\xi.$$
+
+Для $u(X,0)=40\sin^3(\pi X/L)$ тождество $\sin^3 z=(3\sin z-\sin3z)/4$ оставляет две моды. Их сумма даёт точное поле в кельвинах. В центре оба слагаемых положительны и убывают, поэтому момент пересечения порога 20 К единственен.
+
+```{python}
+#| label: green-reference
+def two_modes(x, t, rate1, rate3):
+    phase = np.pi * np.asarray(x) / length
+    return delta_T / 4 * (
+        3 * np.exp(-rate1 * t) * np.sin(phase)
+        - np.exp(-rate3 * t) * np.sin(3 * phase)
+    )
+
+
+def green_profile(x, t):
+    rate1 = alpha * (np.pi / length) ** 2
+    return two_modes(x, t, rate1, 9 * rate1)
+
+
+half_time = brentq(lambda t: green_profile(length / 2, t) - delta_T / 2,
+                   0.0, length**2 / alpha)
+print(f"В центре останется {delta_T/2:.0f} К сверх фона через {half_time:.2f} с.")
+```
+
+```{python}
+#| label: green-interval
+def green_kernel(x, xi, t, n_modes=80):
+    """Отдельный столбец для каждой точки нагрева xi. Время t положительно."""
+    wave = np.arange(1, n_modes + 1) * np.pi / length
+    observations = np.sin(np.outer(np.atleast_1d(x), wave))
+    sources = np.sin(np.outer(wave, np.atleast_1d(xi)))
+    return (2 / length) * (observations * np.exp(-alpha * wave**2 * t)) @ sources
+```
+
+```{python}
+#| label: fig-green-impulse
+#| fig-cap: 'Единичный импульс внесён в X = 0,35 м. Оба торца поддерживают нулевой избыток температуры.'
+#| fig-alt: 'Три кривые отклика на единичный нагрев. С течением времени профиль расширяется, его максимум снижается.'
+fig, ax = plt.subplots()
+for t, color, style in [(20, red, "-"), (120, blue, "--"), (500, green, "-.")]:
+    ax.plot(plot_x, green_kernel(plot_x, 0.35, t)[:, 0], style,
+            color=color, label=f"{t} с")
+ax.axvline(0.35, color=ink, lw=0.9, ls=":")
+ax.set(xlabel="Координата X, м", ylabel="Отклик G, 1/м", xlim=(0, length), ylim=(0, None))
+ax.legend()
+plt.show()
+```
+
+В рисунке ниже восемь полос одинаковой ширины объединены в четыре зеркальные пары. Сумма вкладов каждой пары симметрична относительно середины. Толстая кривая складывает все четыре пары. Пустые кружки независимо рассчитаны по формуле двух мод.
+
+```{python}
+#| label: fig-green-sum
+#| fig-cap: 'Тонкие линии — пары полос, пронумерованные от левого торца. Тёмная линия — их сумма через 200 с, кружки — точное решение.'
+#| fig-alt: 'Четыре незакрашенных симметричных кривых показывают вклады зеркальных пар. Их сумма совпадает с точками точного решения.'
+fig, ax = plt.subplots(figsize=(6.6, 3.9))
+width = length / 8
+xi = (np.arange(8) + 0.5) * width
+terms = green_kernel(plot_x, xi, 200) * (initial_profile(xi) * width)
+for i, (color, style) in enumerate([("#8c846b", ":"), (green, "-."),
+                                    (blue, "--"), (red, "-")]):
+    pair = terms[:, i] + terms[:, -1-i]
+    np.testing.assert_allclose(pair, pair[::-1], atol=1e-12)
+    ax.plot(plot_x, pair, style, color=color, lw=1.8, label=f"Полосы {i+1} и {8-i}")
+total = terms.sum(axis=1)
+exact = green_profile(plot_x, 200)
+np.testing.assert_allclose(total, exact, atol=1e-8)
+ax.plot(plot_x, total, color=ink, lw=2.7, label="Все 8 полос")
+ax.plot(plot_x[::25], exact[::25], "o", ms=4, mfc="white", mec=ink, label="Две моды")
+ax.set(xlabel="Координата X, м", ylabel="Избыток u, К", xlim=(0, length), ylim=(0, 40))
+ax.legend(ncol=2, loc="upper center", fontsize=9)
+plt.show()
+```
+
+```{python}
+#| label: fig-green-profiles
+#| fig-cap: 'Полный температурный профиль. Точка отмечает избыток 20 К в центре стержня.'
+#| fig-alt: 'Четыре симметричных профиля. Высота пика со временем падает от 40 К, концы остаются при нуле.'
+fig, ax = plt.subplots()
+for t, color, style in [(0, ink, "-"), (200, blue, "--"),
+                        (half_time, red, "-"), (1000, green, "-.")]:
+    ax.plot(plot_x, green_profile(plot_x, t), style, color=color, label=f"{t:.0f} с")
+ax.plot(length / 2, delta_T / 2, "o", color=red)
+ax.set(xlabel="Координата X, м", ylabel="Избыток u, К", xlim=(0, length), ylim=(0, 43))
+ax.legend(ncol=2)
+plt.show()
+```
+
+## От точного поля к численной сетке
+
+Точное решение теперь служит эталоном. Для расчёта заменяем координату узлами $X_j=jh$, где $h=L/N$, а время — последовательностью $t_n=n\Delta t$. Храним $u_j^n\approx u(X_j,t_n)$ в кельвинах. На каждом слое торцы равны нулю. Число $r=\alpha\Delta t/h^2$ учитывает оба шага. Функция `second_diff` возвращает числитель центральной разности.
+
+```{python}
+#| label: mesh-diagram
+def show_mesh(implicit):
+    fig, ax = plt.subplots(figsize=(6.15, 3.3))
+    nodes = np.arange(7)
+    for k in nodes:
+        ax.plot([k, k], [-0.1, 1.14], color="#e0e5e7", lw=0.8, zorder=0)
+    for n in (0, 1):
+        ax.plot(nodes, np.full(7, n), color="#ced9dd", lw=1, zorder=0)
+        ax.scatter(
+            nodes[1:-1],
+            np.full(5, n),
+            s=70,
+            facecolor=blue if n == 0 else "white",
+            edgecolor=blue if n == 0 else red,
+            zorder=3,
+        )
+        ax.scatter([0, 6], [n, n], marker="s", s=90, color=ink, zorder=4)
+    level = 1 if implicit else 0
+    for k in [2, 3, 4]:
+        ax.scatter(
+            [k],
+            [level],
+            s=130,
+            facecolor="white" if implicit else blue,
+            edgecolor=red if implicit else blue,
+            zorder=4,
+        )
+    if implicit:
+        ax.plot([2, 4], [1, 1], color=red, lw=3, zorder=1)
+        arrow(ax, (3, 0.12), (3, 0.82), blue)
+    else:
+        for k in [2, 3, 4]:
+            arrow(ax, (k, 0.11), (3 + (k - 3) * 0.13, 0.86), blue)
+    ax.text(0, 1.23, "0", ha="center")
+    ax.text(6, 1.23, "0", ha="center")
+    ax.set(
+        xticks=nodes,
+        xticklabels=["0", "", "j−1", "j", "j+1", "", "N"],
+        yticks=[0, 1],
+        yticklabels=["n", "n+1"],
+        xlabel="Номер узла",
+        ylabel="Слой времени",
+        xlim=(-0.4, 6.45),
+        ylim=(-0.2, 1.5),
+    )
+    plt.show()
+```
+
+```{python}
+#| label: fig-explicit-mesh
+#| fig-cap: 'Закрашенные кружки известны. Три стрелки сходятся в узле, для которого ищем новую температуру.'
+#| fig-alt: 'На диаграмме два временных слоя и фиксированные края. Три соседних значения снизу нужны для одного значения сверху.'
+show_mesh(False)
+```
+
+```{python}
+#| label: explicit-step
+def second_diff(u):
+    return u[:-2] - 2 * u[1:-1] + u[2:]
+
+
+def explicit_step(u, r):
+    new = np.zeros_like(u)
+    new[1:-1] = u[1:-1] + r * second_diff(u)
+    return new
+```
+
+### Неявный шаг и прогонка
+
+В уравнении $\partial u/\partial t=\alpha\,\partial^2u/\partial X^2$ заменим кривизну её значением в конце шага. Для внутреннего узла получаем
+
+$$-r\,u_{j-1}^{n+1}+(1+2r)u_j^{n+1}-r\,u_{j+1}^{n+1}=u_j^n.$$
+
+В первой и последней строках одно из соседних значений задано на торце. В опыте с тремя внутренними узлами и $r=1$ ожидаем $u^{n+1}=(0,1/7,3/7,1/7,0)$ К.
+
+```{python}
+#| label: fig-implicit-mesh
+#| fig-cap: 'Пустые кружки на верхнем слое обозначают неизвестные. Новое значение связано с двумя новыми соседями.'
+#| fig-alt: 'Красным соединены три узла верхнего слоя, квадраты на краях известны и равны нулю.'
+show_mesh(True)
+```
+
+```{python}
+#| label: thomas-factor
+def thomas_factor(lower, diag, upper):
+    pivots = diag.astype(float, copy=True)
+    multipliers = lower.astype(float, copy=True)
+    for i in range(1, len(pivots)):
+        multipliers[i - 1] /= pivots[i - 1]
+        pivots[i] -= multipliers[i - 1] * upper[i - 1]
+    return multipliers, pivots, upper.copy()
+```
+
+```{python}
+#| label: thomas-solve
+def thomas_solve(factors, rhs):
+    lower, pivots, upper = factors
+    y = rhs.astype(float, copy=True)
+    for i in range(1, len(y)):
+        y[i] -= lower[i - 1] * y[i - 1]
+    y[-1] /= pivots[-1]
+    for i in range(len(y) - 2, -1, -1):
+        y[i] = (y[i] - upper[i] * y[i + 1]) / pivots[i]
+    return y
+```
+
+Прогонка решает трёхдиагональную систему. Первая функция один раз исключает элементы под диагональю и сохраняет множители. Вторая применяет то же исключение к новой правой части, затем подставляет значения от последнего узла к первому. Проверим результат независимо, умножив матрицу на заранее выбранный вектор.
+
+```{python}
+#| label: thomas-check
+matrix = np.diag([4., 5., 6.]) + np.diag([-1., -2.], 1) + np.diag([-2., -1.], -1)
+known = np.array([1., -1., 2.])
+factors = thomas_factor(matrix.diagonal(-1), matrix.diagonal(), matrix.diagonal(1))
+np.testing.assert_allclose(thomas_solve(factors, matrix @ known), known, atol=1e-14)
+```
+
+Для расчёта трёх схем `theta` задаёт вес кривизны на новом слое. Значения 0, 1 и 1/2 соответствуют явному Эйлеру, неявному Эйлеру и Кранку–Николсону. В неявных схемах побочные диагонали равны $-\theta r$, главная — $1+2\theta r$. Матрица строго диагонально преобладает. При постоянном шаге достаточно одного разложения на весь расчёт.
+
+```{python}
+#| label: heat-solver
+schemes = [('Явная', 0.0, red, 'o'), ('Неявная', 1.0, blue, 's'),
+           ('Кранк–Николсон', 0.5, green, '^')]
+
+
+def heat_layers(u0, r, steps, theta):
+    """Последовательность слоёв вместе с начальным. На концах u=0."""
+    u = np.array(u0, dtype=float, copy=True)
+    u[[0, -1]] = 0.0
+    yield u
+    if theta == 0:
+        for _ in range(steps):
+            u = explicit_step(u, r)
+            yield u
+        return
+    n = len(u) - 2
+    off = np.full(n - 1, -theta * r)
+    factors = thomas_factor(off, np.full(n, 1 + 2 * theta * r), off)
+    for _ in range(steps):
+        rhs = u[1:-1] if theta == 1 else u[1:-1] + (1 - theta) * r * second_diff(u)
+        u = np.pad(thomas_solve(factors, rhs), 1)
+        yield u
+
+
+def heat_at(u0, t_end, steps, theta):
+    h = length / (len(u0) - 1)
+    r = alpha * (t_end / steps) / h**2
+    for u in heat_layers(u0, r, steps, theta):
+        pass
+    return u
+```
+
+```{python}
+#| label: fig-three-nodes
+#| fig-cap: 'После неявного шага центр остывает, а соседи нагреваются. Оба торца по-прежнему закреплены на нуле.'
+#| fig-alt: 'Пять узлов. На старом слое единица в центре, после неявного шага три внутренние температуры равны одной седьмой, трём седьмым и одной седьмой.'
+small_old = np.array([0.0, 0.0, 1.0, 0.0, 0.0])
+small_new = list(heat_layers(small_old, 1, 1, 1))[-1]
+np.testing.assert_allclose(small_new, [0, 1 / 7, 3 / 7, 1 / 7, 0])
+fig, ax = plt.subplots(figsize=(6.1, 3.5))
+j = np.arange(5)
+ax.plot(j, small_old, "o--", color=blue, label="До шага")
+ax.plot(j, small_new, "o-", color=red, label="После шага")
+for i, txt in [(1, "1/7"), (2, "3/7"), (3, "1/7")]:
+    ax.annotate(
+        txt,
+        (i, small_new[i]),
+        xytext=(0, 8),
+        textcoords="offset points",
+        ha="center",
+        color=red,
+    )
+ax.scatter([0, 4], [0, 0], marker="s", color=ink, zorder=4)
+ax.set(xticks=j, xlabel="Номер узла", ylabel="Избыток u, К", ylim=(-0.06, 1.12))
+ax.legend()
+plt.show()
+```
+
+### Почему явному шагу нужна граница устойчивости
+
+Для узловой синусоиды $\sin(k\pi j/N)$ явный шаг умножает амплитуду на $g=1-4r\sin^2(k\pi/(2N))$. При $r\le1/2$ все такие множители по модулю не превышают единицы. В физических единицах это $\Delta t\le h^2/(2\alpha)$. На сетке из 40 интервалов с $h=0.025$ м предельный шаг равен 3,125 с. На графике измеряем проекцию вычисленного решения на начальную волну.
+
+```{python}
+#| label: grid-mode
+N_mode = 40
+x_mode = np.linspace(0, length, N_mode + 1)
+high_mode = np.sin((N_mode - 1) * np.pi * x_mode / length)
+high_mode[[0, -1]] = 0.0
+
+
+def mode_amplitudes(r, theta, steps):
+    norm_sq = high_mode @ high_mode
+    return np.array([u @ high_mode / norm_sq
+                     for u in heat_layers(high_mode, r, steps, theta)])
+```
+
+```{python}
+#| label: fig-grid-wave
+#| fig-cap: 'Узловые значения длинной и короткой мод на одной сетке. Квадраты обозначают заданные нули.'
+#| fig-alt: 'На сетке с двенадцатью интервалами первая мода плавно изгибается, у одиннадцатой знак меняется почти между каждыми соседями.'
+fig, axes = plt.subplots(2, 1, figsize=(6.1, 3.8), sharex=True)
+n_draw = 12
+jj = np.arange(n_draw + 1)
+for ax, k, color in zip(axes, [1, n_draw - 1], [blue, red]):
+    ax.axhline(0, color="#9daab0", lw=0.8)
+    ax.plot(jj, np.sin(k * np.pi * jj / n_draw), "o-", color=color, ms=5)
+    ax.scatter([0, n_draw], [0, 0], marker="s", color=ink, zorder=3)
+    ax.set(ylabel=f"k = {k}", yticks=[-1, 0, 1], ylim=(-1.2, 1.2))
+axes[-1].set(xlabel="Номер узла j", xticks=[0, 3, 6, 9, 12])
+plt.show()
+```
+
+```{python}
+#| label: fig-explicit-stability
+#| fig-cap: 'Одна и та же короткая мода при четырёх шагах. На границе устойчивости её амплитуда на этой сетке убывает очень медленно.'
+#| fig-alt: 'Кривые при r = 0,10 и 0,45 убывают, при r = 0,50 почти горизонтальны, при r = 0,55 растут.'
+fig, ax = plt.subplots(figsize=(6.1, 3.8))
+for r, color, marker, style in [(0.10, green, "v", "-."), (0.45, blue, "o", "--"),
+                                (0.50, ink, "D", ":"), (0.55, red, "s", "-")]:
+    amp = mode_amplitudes(r, 0.0, 24)
+    gain = 1 - 4 * r * np.cos(np.pi / (2 * N_mode))**2
+    np.testing.assert_allclose(amp, gain**np.arange(25), atol=2e-12)
+    ax.semilogy(np.abs(amp), style, color=color, marker=marker, markevery=4,
+                ms=4, label=f"r = {r:.2f}")
+ax.set(xlabel="Номер шага", ylabel="Модуль амплитуды", xlim=(0, 24))
+ax.legend(ncol=2)
+plt.show()
+```
+
+### Кранк–Николсон и короткие волны
+
+При фиксированной сетке обозначим через $A$ матрицу, для которой $(Au)_j=\alpha(u_{j-1}-2u_j+u_{j+1})/h^2$. Численный интеграл скорости изменения температуры за шаг по правилу трапеций даёт
+
+$$u^{n+1}-u^n=\frac{\Delta t}{2}\big(Au^n+Au^{n+1}\big).$$
+
+Если мода имеет скорость затухания $\lambda>0$ и $z=\lambda\Delta t$, множитель одного шага равен $e^{-z}$ у точного решения, $1/(1+z)$ у неявного Эйлера и $(1-z/2)/(1+z/2)$ у трапеции. У последнего знак меняется при $z>2$.
+
+```{python}
+#| label: fig-time-quadrature
+#| fig-cap: 'Три приближения площади под кривой скорости охлаждения на одном шаге.'
+#| fig-alt: 'Явный Эйлер использует левый прямоугольник, неявный — правый, Кранк–Николсон — трапецию.'
+fig, axes = plt.subplots(1, 3, figsize=(7.1, 2.85), sharey=True)
+fraction = np.linspace(0, 1, 120)
+rate = np.exp(-fraction)
+for ax, name, ends, color in zip(
+    axes,
+    ["Явный", "Неявный", "Кранк–Николсон"],
+    [(rate[0], rate[0]), (rate[-1], rate[-1]), (rate[0], rate[-1])],
+    [blue, green, red],
+):
+    ax.fill_between([0, 1], [0, 0], ends, color=color, alpha=0.23)
+    ax.plot([0, 1], ends, color=color)
+    ax.plot(fraction, rate, color=ink, lw=2)
+    ax.set(
+        title=name,
+        xticks=[0, 1],
+        xticklabels=[r"$t_n$", r"$t_{n+1}$"],
+        yticks=[],
+        ylim=(0, 1.15),
+        xlim=(0, 1),
+    )
+axes[0].set_ylabel("Скорость охлаждения")
+plt.show()
+```
+
+```{python}
+#| label: fig-cn-ringing
+#| fig-cap: 'Короткая мода при крупном шаге. Знак амплитуды сохранён на графике.'
+#| fig-alt: 'Кривая Кранка–Николсона попеременно выше и ниже нуля. Неявный Эйлер гасит моду за несколько шагов.'
+fig, ax = plt.subplots()
+r = 5.0
+n = np.arange(9)
+z = 4 * r * np.sin((N_mode - 1) * np.pi / (2 * N_mode))**2
+ax.axhline(0, color=ink, lw=0.8)
+ax.plot(n, np.exp(-z * n), ':', color=ink, label='Точно на сетке')
+ax.plot(n, mode_amplitudes(r, 1, 8), 's--', color=blue, label='Неявная')
+ax.plot(n, mode_amplitudes(r, 0.5, 8), 'o-', color=green, label='Кранк–Николсон')
+ax.set(xlabel='Номер шага', ylabel='Амплитуда со знаком', ylim=(-1, 1.12))
+ax.legend()
+plt.show()
+```
+
+### Сколько стоят прогнозы времени остывания
+
+Считаем на одной сетке из 40 интервалов до физического времени 800 с. Сохраняем показание в центре на каждом слое и находим время $u=20$ К линейной интерполяцией. Засекаем весь численный расчёт, включая подготовку прогонки и чтение порога. Начальное поле и аналитический эталон общие. После одного прогрева берём медиану семи замеров, по три расчёта в каждом. Миллисекунды относятся к компьютеру, на котором выполнена ячейка. В таблице первой идёт схема с наименьшим временем вычислений.
+
+```{python}
+#| label: fig-threshold-crossing
+#| fig-cap: 'Два соседних показания датчика определяют время пересечения порога.'
+#| fig-alt: 'Отрезок между измерениями в 420 и 430 с пересекает горизонталь 20 К примерно в 423 с.'
+fig, ax = plt.subplots(figsize=(6.2, 3.7))
+cross_x = np.linspace(0, length, 41)
+cross_times = np.arange(81) * 10.0
+readings = np.array(
+    [u[20] for u in heat_layers(initial_profile(cross_x), 1.6, 80, 0.5)]
+)
+idx = np.flatnonzero(readings <= 20)[0]
+t_pair = cross_times[idx - 1 : idx + 1]
+u_pair = readings[idx - 1 : idx + 1]
+crossing_time = np.interp(20, u_pair[::-1], t_pair[::-1])
+ax.axhline(20, color="#8c979d", ls="--")
+ax.plot(t_pair, u_pair, "o-", color=blue, ms=8)
+ax.axvline(crossing_time, color=red, lw=1, ls=":")
+ax.scatter(crossing_time, 20, color=red, s=65, zorder=4)
+ax.annotate(
+    f"{crossing_time:.1f} с", (crossing_time, 20), xytext=(10, 12), textcoords="offset points", color=red
+)
+ax.set(
+    xlabel="Время t, с", ylabel="Термометр в центре, К сверх фона", xticks=t_pair, xlim=(418, 432)
+)
+plt.show()
+```
+
+```{python}
+#| label: cooling-benchmark
+from timeit import repeat
+
+n_intervals = 40
+h = length / n_intervals
+u_start = initial_profile(np.linspace(0, length, n_intervals + 1))
+t_end = 800.0
+
+
+def cooling_prediction(theta, dt):
+    steps = round(t_end / dt)
+    times = np.arange(steps + 1) * dt
+    r = alpha * dt / h**2
+    center = np.fromiter((layer[n_intervals // 2] for layer in heat_layers(u_start, r, steps, theta)),
+                         dtype=float, count=steps + 1)
+    return np.interp(delta_T / 2, center[::-1], times[::-1])
+
+
+measurements = []
+for name, theta, _, _ in schemes:
+    dt = 2.5 if theta == 0 else 10.0
+    crossing = cooling_prediction(theta, dt)
+    elapsed = np.median(repeat(lambda: cooling_prediction(theta, dt), number=3, repeat=7)) / 3
+    error = crossing - half_time
+    row = [name, f"{dt:g}", round(t_end / dt), f"{crossing:.2f}", f"{error:+.2f}",
+           f"{1000 * elapsed:.2f}"]
+    measurements.append((elapsed, row))
+rows = [row for elapsed, row in sorted(measurements, key=lambda item: item[0])]
+show_table(["Схема", "Шаг, с", "Шагов", "Порог, с", "Ошибка, с", "Расчёт, мс"], rows)
+```
+
+## Разделяем ошибки по времени и по координате
+
+На узлах синусы остаются собственными векторами матрицы $A$. Сравнение скоростей затухания в единицах с$^{-1}$ даёт
+
+$$\lambda_{k,h}=\frac{4\alpha}{h^2}\sin^2\!\left(\frac{k\pi h}{2L}\right),
+\qquad \lambda_k=\alpha\left(\frac{k\pi}{L}\right)^2.$$
+
+Временную ошибку измеряем при $t=400$ с относительно точного решения на той же сетке, пространственную — сравнивая два точных по времени решения. В обоих случаях $E$ — максимальная по узлам ошибка температуры в кельвинах.
+
+```{python}
+#| label: discrete-reference
+def grid_reference(x, t):
+    h = x[1] - x[0]
+    wave = np.array([1, 3]) * np.pi / length
+    rates = 4 * alpha * np.sin(wave * h / 2)**2 / h**2
+    return two_modes(x, t, *rates)
+
+
+def max_error(u, ref):
+    return np.max(np.abs(u - ref))
+```
+
+```{python}
+#| label: time-convergence
+t_star = 400.0
+x_time = np.linspace(0, length, 17)
+step_counts = np.array([24, 48, 96, 192])
+dts = t_star / step_counts
+time_errors = {}
+for name, theta, _, _ in schemes:
+    reference = grid_reference(x_time, t_star)
+    time_errors[name] = np.array([
+        max_error(heat_at(initial_profile(x_time), t_star, count, theta), reference)
+        for count in step_counts
+    ])
+```
+
+```{python}
+#| label: fig-time-order
+#| fig-cap: 'Временная ошибка. Порядок в легенде измерен по двум самым малым шагам.'
+#| fig-alt: 'При уменьшении шага вдвое ошибки двух схем Эйлера уменьшаются примерно вдвое, Кранка–Николсона — вчетверо.'
+fig, ax = plt.subplots()
+for name, _, color, marker in schemes:
+    errors = time_errors[name]
+    order = np.log2(errors[-2] / errors[-1])
+    ax.loglog(dts, errors, color=color, marker=marker,
+              linestyle='--' if name == 'Неявная' else '-',
+              markerfacecolor='none' if name == 'Неявная' else color,
+              label=f'{name}, p = {order:.2f}')
+ax.set(xlabel=r'Шаг по времени $\Delta t$, с', ylabel='Максимальная ошибка, К')
+ax.legend()
+plt.show()
+```
+
+```{python}
+#| label: space-order
+rows = []
+previous = None
+for N in (8, 16, 32, 64, 128):
+    x = np.linspace(0, length, N + 1)
+    error = max_error(grid_reference(x, t_star), green_profile(x, t_star))
+    order = '—' if previous is None else f'{np.log2(previous / error):.3f}'
+    rows.append([N, f'{error:.3e}', order])
+    previous = error
+show_table(['Интервалов N', 'Ошибка по пространству, К', 'Порядок'], rows)
+```
+
+## Метод прямых
+
+Сохраняем разности по $X$ и передаём систему $du/dt=Au$ решателю ОДУ из лекции 3. Вектор содержит $N-1$ внутренних температур. Матрица $A$ включает $\alpha/h^2$ и одновременно служит якобианом системы. Сравниваем ошибки при одном времени 400 с, меняя относительный допуск `rtol` и абсолютный `atol` (в кельвинах).
+
+```{python}
+#| label: lines-matrix
+N_lines = 64
+x_lines = np.linspace(0, length, N_lines + 1)
+w0 = initial_profile(x_lines)[1:-1]
+h_lines = length / N_lines
+A = (alpha / h_lines**2) * diags([1., -2., 1.], [-1, 0, 1],
+                        shape=(N_lines - 1, N_lines - 1), format='csc')
+```
+
+```{python}
+#| label: lines-step
+def integrate_lines(rtol):
+    sol = solve_ivp(lambda t, w: A @ w, (0.0, t_star), w0,
+                    method='BDF', jac=A, rtol=rtol, atol=rtol * 1e-3)
+    if not sol.success:
+        raise RuntimeError(sol.message)
+    return sol
+```
+
+```{python}
+#| label: lines-comparison
+rows = []
+for tol in [1e-4, 1e-6, 1e-8]:
+    sol = integrate_lines(tol)
+    u = np.pad(sol.y[:, -1], 1)
+    err_t = max_error(u, grid_reference(x_lines, t_star))
+    err_full = max_error(u, green_profile(x_lines, t_star))
+    rows.append([f'{tol:.0e}', f'{err_t:.2e}', f'{err_full:.2e}', sol.nfev, sol.nlu])
+show_table(['rtol', 'Ошибка по t, К', 'Полная ошибка, К', 'Вызовов f', 'LU-разложений'], rows)
+```
+
+## Один материал с температурной зависимостью
+
+Пусть нагретый материал проводит тепло лучше. При постоянной объёмной теплоёмкости зададим $\alpha(u)=\alpha(0)[1+u/(40\,\mathrm K)]$. При начальном максимуме коэффициент вдвое больше фонового. Тогда
+
+$$\frac{\partial u}{\partial t}=\frac{\partial}{\partial X}
+\left(\alpha(u)\frac{\partial u}{\partial X}\right).$$
+
+На грани двух соседних ячеек вычисляем поток один раз. Величина $q=-\alpha(u)\,\partial u/\partial X$ равна тепловому потоку, делённому на постоянную $\rho c$. В балансе всего стержня внутренние потоки взаимно сокращаются. В тех же единицах запас равен $h\sum_j u_j$ и его уменьшение должно совпасть с интегралом $q(L,t)-q(0,t)$ по времени.
+
+```{python}
+#| label: nonlinear-rod
+def nonlinear_rod(n_intervals, t_end):
+    x = np.linspace(0, length, n_intervals + 1)
+    h = length / n_intervals
+    u = initial_profile(x)
+    max_diffusivity = 2 * alpha
+    steps = int(np.ceil(t_end / (0.45 * h**2 / max_diffusivity)))
+    dt = t_end / steps
+    initial_heat = h * u[1:-1].sum()
+    heat_out = 0.0
+    for _ in range(steps):
+        mean_u = (u[:-1] + u[1:]) / 2
+        flux = -alpha * (1 + mean_u / delta_T) * np.diff(u) / h
+        u[1:-1] -= dt * np.diff(flux) / h
+        heat_out += dt * (flux[-1] - flux[0])
+    residual = h * u[1:-1].sum() + heat_out - initial_heat
+    return x, u, residual
+
+
+rod_runs = {n: nonlinear_rod(n, t_star) for n in (40, 80, 160)}
+rows = []
+for n, (x, u, residual) in rod_runs.items():
+    center = u[n // 2]
+    assert abs(residual) < 1e-10 and u.min() > -1e-12
+    rows.append([n, f"{center:.4f}", f"{residual:+.1e}"])
+show_table(["Интервалов", "Центр через 400 с, К сверх фона", "Невязка, К·м"], rows)
+```
+
+```{python}
+#| label: fig-nonlinear-rod
+#| fig-cap: 'Через 400 с середина холоднее, если в горячей части материала перенос ускоряется.'
+#| fig-alt: 'Два симметричных профиля одного стержня через 400 с. При температурной зависимости пик ниже, а тепло шире разошлось по стержню.'
+x, u, _ = rod_runs[160]
+fig, ax = plt.subplots(figsize=(6.1, 3.65))
+ax.plot(x, green_profile(x, t_star), "--", color=blue, label="Постоянная α")
+ax.plot(x, u, color=red, label="α растёт с температурой")
+ax.set(xlabel="Координата X, м", ylabel="Избыток u, К", xlim=(0, length), ylim=(0, 25))
+ax.legend()
+plt.show()
+```
+
+## Многомерная задача. Остывание пластины
+
+Размеры тонкой пластины $L_x=1$ м и $L_y=0.5$ м. Обе широкие стороны теплоизолированы, нагрев равномерен по толщине. Все четыре кромки при $T_b$. Начальное горячее пятно радиуса 0,125 м имеет центр в $(0.35,0.20)$ м. На расстоянии $d$ от центра $u=40\max(1-d^2/R^2,0)^3$ К. Требуется поле $T(X,Y,t)=T_b+u(X,Y,t)$ во всей пластине.
+
+```{python}
+#| label: plate-data
+Lx, Ly = 1.0, 0.5
+spot_x, spot_y, radius = 0.35, 0.20, 0.125
+
+
+def plate_grid(nx, ny):
+    return np.meshgrid(np.linspace(0, Lx, nx + 1), np.linspace(0, Ly, ny + 1))
+
+
+def hot_spot(X, Y):
+    d2 = (X - spot_x) ** 2 + (Y - spot_y) ** 2
+    return delta_T * np.maximum(1 - d2 / radius**2, 0) ** 3
+```
+
+$$\frac{\partial u}{\partial t}
+=\alpha\left(\frac{\partial^2u}{\partial X^2}+\frac{\partial^2u}{\partial Y^2}\right).$$
+
+Каждая вторая производная даёт свою пару соседей. В массиве `u[j, i]` первая координата индекса — номер строки по $Y$, вторая — столбец по $X$. Веса $r_x=\alpha\Delta t/h_x^2$ и $r_y=\alpha\Delta t/h_y^2$ определяются шагами по осям. Центральный вес равен $1-2(r_x+r_y)$. Чтобы все пять весов были неотрицательны, нужно $r_x+r_y\le1/2$. На квадратной сетке это $\Delta t\le h^2/(4\alpha)$. Один шаг требует $O(N_xN_y)$ операций.
+
+```{python}
+#| label: plate-step
+def plate_step(u, rx, ry):
+    middle = u[1:-1, 1:-1]
+    along_x = u[1:-1, 2:] - 2 * middle + u[1:-1, :-2]
+    along_y = u[2:, 1:-1] - 2 * middle + u[:-2, 1:-1]
+    new = np.zeros_like(u)
+    new[1:-1, 1:-1] = middle + rx * along_x + ry * along_y
+    return new
+```
+
+```{python}
+#| label: fig-plate-stencil
+#| fig-cap: 'У внутреннего узла четыре соседа. По горизонтали и по вертикали могут быть разные шаги.'
+#| fig-alt: 'На сетке выделен крест из пяти точек. Вдоль горизонтальных рёбер стоят веса rx, вдоль вертикальных — ry.'
+fig, ax = plt.subplots(figsize=(6, 3.8))
+for j in range(-2, 3):
+    ax.plot([-2, 2], [j, j], color="#e0e5e7", lw=0.8)
+    ax.plot([j, j], [-2, 2], color="#e0e5e7", lw=0.8)
+for xx, yy, c in [(-1, 0, blue), (1, 0, blue), (0, -1, green), (0, 1, green)]:
+    ax.scatter(xx, yy, s=125, color=c, zorder=3)
+    arrow(ax, (0.85 * xx, 0.85 * yy), (0.14 * xx, 0.14 * yy), c)
+    ax.text(
+        xx + (0.22 if xx == 0 else 0),
+        yy + (0.24 if yy == 0 else 0),
+        r"$r_x$" if xx else r"$r_y$",
+        color=c,
+        ha="center",
+        va="center",
+    )
+ax.scatter(0, 0, s=150, color=ink, zorder=4)
+ax.text(0.13, -0.3, "(i, j)", color=ink)
+ax.set(
+    xticks=[-1, 0, 1],
+    xticklabels=["i−1", "i", "i+1"],
+    yticks=[-1, 0, 1],
+    yticklabels=["j−1", "j", "j+1"],
+    xlabel="Столбец по X",
+    ylabel="Строка по Y",
+    xlim=(-1.8, 1.8),
+    ylim=(-1.45, 1.45),
+    aspect="equal",
+)
+plt.show()
+```
+
+```{python}
+#| label: plate-run
+def run_plate(initial, output_times):
+    """Снимки в заданном начальном состоянии и в запрошенные моменты, в секундах."""
+    u = initial.copy()
+    ny, nx = np.array(u.shape) - 1
+    hx, hy = Lx / nx, Ly / ny
+    dt_limit = 0.45 / (alpha * (1 / hx**2 + 1 / hy**2))
+    snapshots = {0.0: u.copy()}
+    time = 0.0
+    for end in sorted(set(output_times)):
+        if end == time:
+            continue
+        if end < time:
+            raise ValueError("Время снимка должно быть неотрицательным.")
+        steps = int(np.ceil((end - time) / dt_limit))
+        dt = (end - time) / steps
+        rx, ry = alpha * dt / hx**2, alpha * dt / hy**2
+        for _ in range(steps):
+            u = plate_step(u, rx, ry)
+        snapshots[end] = u.copy()
+        time = end
+    return snapshots
+```
+
+Сначала проверим обе оси по раздельной моде с известным решением
+
+$$u=40\sin(\pi X/L_x)\sin(\pi Y/L_y)
+\exp[-\alpha\pi^2(L_x^{-2}+L_y^{-2})t].$$
+
+Берём неодинаковые шаги по двум осям. Тогда перестановка направлений в массиве проявится в ошибке. Проверяем при $t=60$ с. Одновременно уменьшаем $h_x$ и $h_y$ вдвое, а $\Delta t$ — примерно вчетверо.
+
+```{python}
+#| label: plate-reference-check
+rows = []
+plate_errors = []
+for nx, ny in [(40, 16), (80, 32), (160, 64)]:
+    X, Y = plate_grid(nx, ny)
+    mode0 = delta_T * np.sin(np.pi * X / Lx) * np.sin(np.pi * Y / Ly)
+    end = 60.0
+    snaps = run_plate(mode0, [end])
+    exact = mode0 * np.exp(-alpha * np.pi**2 * (1 / Lx**2 + 1 / Ly**2) * end)
+    error = max_error(snaps[end], exact)
+    order = "—" if not plate_errors else f"{np.log2(plate_errors[-1] / error):.2f}"
+    plate_errors.append(error)
+    rows.append([f"{nx} × {ny}", f"{error:.3e}", order])
+show_table(["Интервалы по X × Y", "Ошибка через 60 с, К", "Порядок"], rows)
+assert 1.8 < np.log2(plate_errors[-2] / plate_errors[-1]) < 2.2
+```
+
+```{python}
+#| label: plate-experiment
+X_plate, Y_plate = plate_grid(160, 80)
+plate_maps = run_plate(hot_spot(X_plate, Y_plate), [10.0, 35.0, 100.0])
+assert all(u.min() >= -1e-12 and u.max() <= delta_T + 1e-12 for u in plate_maps.values())
+assert np.all(np.diff([u.max() for u in plate_maps.values()]) < 0)
+
+
+def draw_plate(ax, field):
+    ax.set_aspect("equal")
+    return ax.pcolormesh(X_plate, Y_plate, field, shading="gouraud",
+                         vmin=0, vmax=delta_T, cmap="inferno")
+```
+
+```{python}
+#| label: fig-plate-geometry
+#| fig-cap: 'Начальное распределение. Окружность отмечает границу области нагрева, четыре кромки держат при температуре термостата.'
+#| fig-alt: 'В прямоугольной пластине видно горячее круглое пятно, смещённое влево и вниз от середины.'
+fig, ax = plt.subplots(figsize=(6.1, 3.35))
+im = draw_plate(ax, plate_maps[0.0])
+ax.add_patch(Circle((spot_x, spot_y), radius, fill=False, edgecolor="#e3cf9d", lw=1, ls="--"))
+ax.set(xlabel="X, м", ylabel="Y, м")
+fig.colorbar(im, ax=ax, label="Избыток u, К", shrink=0.86)
+plt.show()
+```
+
+```{python}
+#| label: fig-plate-snapshots
+#| fig-cap: 'Одна и та же шкала от 0 до 40 К на всех картах. Светлый контур соединяет точки на 1 К теплее кромок.'
+#| fig-alt: 'Четыре карты от 0 до 100 секунд. Яркое ядро гаснет, контур 1 К сначала охватывает всё большую часть пластины.'
+fig, axes = plt.subplots(2, 2, figsize=(9.0, 4.7), sharex=True, sharey=True)
+for ax, (t, field) in zip(axes.flat, plate_maps.items()):
+    im = draw_plate(ax, field)
+    ax.contour(X_plate, Y_plate, field, levels=[1], colors=["#e3cf9d"], linewidths=0.9)
+    ax.set_title(f"t = {t:.0f} с  ·  максимум {field.max():.1f} К", fontsize=12, loc="left", pad=2)
+    ax.set_xticks([0, 0.5, 1])
+    ax.set_yticks([0, 0.25, 0.5])
+    ax.tick_params(labelsize=9)
+for ax in axes[-1]:
+    ax.set_xlabel("X, м", fontsize=11)
+for ax in axes[:, 0]:
+    ax.set_ylabel("Y, м", fontsize=11)
+fig.colorbar(im, ax=list(axes.flat), label="Избыток, К", shrink=0.88, pad=0.025)
+plt.show()
+```
+
+## От теплопроводности к случайному блужданию
+
+В лекции 1 частица делала независимый шаг влево или вправо. Разрешим с вероятностью $1-2r$ остаться в узле. Двигаясь влево и вправо с равными вероятностями $r$, частица за время $\Delta t$ меняет координату на $-h,0,+h$. Вероятность прийти в узел $j$ за следующий шаг равна
+
+$$P_j^{n+1}=rP_{j-1}^n+(1-2r)P_j^n+rP_{j+1}^n.$$
+
+Это то же правило, по которому мы обновляли температуру. Для плотности $p=P_j/h$ и $D=rh^2/\Delta t$ разность справа переходит в $D\,\partial^2 p/\partial X^2$ при сгущении сетки. Дисперсия одного шага $2rh^2$, поэтому на свободной прямой дисперсия после $t/\Delta t$ независимых шагов равна $2Dt$. Сравним две реализации на отрезке с поглощением на торцах и единичным начальным импульсом. Каждый столбец гистограммы нормируем на **первоначальное** число частиц.
+
+```{python}
+#| label: fig-walk-rule
+#| fig-cap: 'Три взаимоисключающих способа оказаться в узле j к следующему шагу.'
+#| fig-alt: 'Стрелки из соседей в центральный узел имеют вес r. Вертикальная стрелка из самого узла имеет вес один минус два r.'
+fig, ax = plt.subplots(figsize=(6, 3.3))
+for xx, txt, weight in [(-1, "j−1", "r"), (0, "j", "1−2r"), (1, "j+1", "r")]:
+    ax.scatter(xx, 0, s=120, color=blue, zorder=3)
+    ax.text(xx, -0.23, txt, ha="center")
+    dx = 0.13 if xx == 0 else xx * 0.1
+    arrow(ax, (xx, 0.12), (0.08 * xx, 0.91), green if xx == 0 else blue)
+    ax.text(
+        xx * 0.55 + dx,
+        0.45,
+        weight,
+        ha="center",
+        color=ink,
+        bbox=dict(facecolor="white", edgecolor="none", pad=1.2),
+    )
+ax.scatter(0, 1.02, s=140, color=red)
+ax.text(0.13, 1.04, "узел j", va="center")
+ax.text(-1.35, 0, "n", ha="right", va="center")
+ax.text(-1.35, 1, "n+1", ha="right", va="center")
+ax.set(xlim=(-1.8, 1.6), ylim=(-0.37, 1.3))
+ax.axis("off")
+plt.show()
+```
+
+```{python}
+#| label: walk-versus-heat
+n_intervals_walk, start_node, n_walk_steps = 40, 12, 180
+r_walk, n_walkers = 0.4, 40000
+pulse = np.zeros(n_intervals_walk + 1)
+pulse[start_node] = 1.0
+expected = pulse.copy()
+walkers = np.full(n_walkers, start_node, dtype=int)
+walk_rng = np.random.default_rng(707)
+for _ in range(n_walk_steps):
+    expected = explicit_step(expected, r_walk)
+    sample = walk_rng.random(walkers.size)
+    walkers += (sample < r_walk).astype(int) - (sample >= 1 - r_walk).astype(int)
+    walkers = walkers[(walkers > 0) & (walkers < n_intervals_walk)]
+observed = np.bincount(walkers, minlength=n_intervals_walk + 1) / n_walkers
+walk_sem = np.sqrt(expected * (1 - expected) / n_walkers)
+assert np.max(np.abs(observed - expected)) < 6 * walk_sem.max()
+```
+
+```{python}
+#| label: fig-walk-heat
+#| fig-cap: 'Столбцы — доля первоначальных 40 000 частиц в узле, линия — явная схема с тем же точечным стартом и холодными границами.'
+#| fig-alt: 'Гистограмма положений уцелевших частиц повторяет кривую дискретного теплового импульса. На концах обе величины равны нулю.'
+fig, ax = plt.subplots()
+nodes = np.arange(n_intervals_walk + 1)
+ax.bar(nodes, observed, width=0.82, color="#9bbdd2", label="Блуждания")
+ax.plot(nodes, expected, color=red, label="Схема для стержня")
+ax.set(
+    xlabel="Номер узла",
+    ylabel="Доля от начального числа частиц",
+    xlim=(0, n_intervals_walk),
+    ylim=(0, None),
+)
+ax.legend()
+plt.show()
+```
+
+## Броуновская частица. Один опыт и его независимые повторения
+
+В случайном блуждании соседние шаги независимы. У броуновской частицы есть инерция, так что её скорость сохраняет память о предшествующем движении. Поставим один численный опыт. Все частицы выпустим из $X=0$, а через 4 с измерим, как далеко они разошлись.
+
+**Ансамбль** здесь — 8192 независимых повторения одного опыта. У всех повторений одна и та же жидкость, одинаковая длительность и одно распределение начальных скоростей. Начальную скорость и последовательность тепловых толчков разыгрываем заново для каждой траектории. Для модельного примера положим $\tau=1$ с и $D=1$ м²/с. Время $\tau$ характеризует трение, $D$ — диффузию частицы на больших временах. При тепловом равновесии начальная скорость нормально распределена со средним ноль и дисперсией $D/\tau$.
+
+### Шаг Эйлера–Маруямы
+
+Пусть $X$ — координата, $v$ — скорость. Без тепловых толчков линейное трение за время $\tau$ уменьшило бы скорость в $e$ раз. Уравнение Ланжевена объединяет движение с этой скоростью, трение и толчки жидкости
+
+$$dX=v\,dt,\qquad dv=-\frac{v}{\tau}\,dt+\frac{\sqrt{2D}}{\tau}\,dW_t.$$
+
+Величина $W_t$ — винеровский процесс. На каждом интервале длительностью $\Delta t$ его приращение независимо от предыдущих, имеет среднее ноль и дисперсию $\Delta t$. Поэтому достаточно взять стандартное нормальное число $\xi_n$ (со средним 0 и дисперсией 1) и положить $\Delta W_n=\sqrt{\Delta t}\,\xi_n$. Множитель $\sqrt{2D}/\tau$ задаёт разброс изменения скорости. Например, дисперсия шумового приращения скорости за один шаг равна $2D\Delta t/\tau^2$.
+
+```{python}
+#| label: fig-particle-forces
+#| fig-cap: 'Трение тормозит движущуюся частицу. Отдельные тепловые толчки могут как замедлять, так и ускорять её.'
+#| fig-alt: 'У частицы скорость направлена вправо, сила сопротивления влево. Две молекулы налетают с противоположных сторон.'
+fig, ax = plt.subplots(figsize=(6.1, 2.85))
+ax.add_patch(Circle((0, 0), 0.52, facecolor="#e8eef0", edgecolor=ink, lw=1.6))
+ax.text(0, 0, "частица", ha="center", va="center", color=ink)
+arrow(ax, (0.48, 0.20), (1.70, 0.20), blue, width=2.7)
+ax.text(1.11, 0.30, r"скорость $v$", ha="center", color=blue)
+arrow(ax, (-0.49, -0.10), (-1.72, -0.10), red, width=2.7)
+ax.text(-1.12, -0.28, r"сопротивление", ha="center", va="top", color=red)
+for start, stop in [((-0.92, 0.78), (-0.39, 0.37)), ((0.89, -0.75), (0.39, -0.37))]:
+    ax.add_patch(Circle(start, 0.085, facecolor="#b6d5ca", edgecolor=green, lw=1.4))
+    arrow(ax, start, stop, green, width=1.8)
+ax.text(0.06, 0.77, "удары молекул", color=green, va="center")
+ax.set(xlim=(-2.0, 2.0), ylim=(-0.91, 1.02), aspect="equal")
+ax.axis("off")
+plt.show()
+```
+
+Эйлер–Маруяма берёт старую скорость $v_n$ в обоих уравнениях. Сначала по ней вычисляем смещение за шаг. К той же скорости прибавляем вклад трения и один случайный толчок
+
+$$X_{n+1}=X_n+v_n\Delta t,\qquad
+v_{n+1}=v_n-\frac{v_n\Delta t}{\tau}+\frac{\sqrt{2D\Delta t}}{\tau}\,\xi_n.$$
+
+Оба новых значения рассчитаны из одного состояния в момент $t_n$. В функции ниже `x` и `v` — массивы по частицам. Одна компонента соответствует одной траектории. Генератор выдаёт отдельное $\xi_n$ каждой компоненте при каждом вызове.
+
+```{python}
+#| label: langevin-step
+def langevin_step(x, v, dt, tau, D, rng):
+    xi = rng.standard_normal(v.shape)
+    kick = np.sqrt(2 * D * dt) / tau * xi
+    return x + v * dt, v - v * dt / tau + kick
+```
+
+```{python}
+#| label: brownian-run
+tau, D = 1.0, 1.0  # с, м²/с
+dt, observation_time, n_paths = 0.02, 4.0, 8192
+steps = round(observation_time / dt)
+rng = np.random.default_rng(705)
+
+x = np.zeros(n_paths)
+v = rng.normal(0, np.sqrt(D / tau), n_paths)
+first_initial_speed = v[0]
+particle_t = np.arange(steps + 1) * dt
+msd = np.zeros(steps + 1)
+tracks = np.zeros((steps + 1, 4))
+
+for n in range(1, steps + 1):
+    x, v = langevin_step(x, v, dt, tau, D, rng)
+    tracks[n] = x[:4]
+    msd[n] = np.mean(x**2)
+    if n == 1:
+        first_updated_speed = v[0]
+
+np.testing.assert_allclose(particle_t[-1], observation_time)
+np.testing.assert_allclose(tracks[-1], x[:4])
+np.testing.assert_allclose(tracks[1, 0], first_initial_speed * dt)
+```
+
+Четыре кривые — первые четыре столбца одного расчёта. Берём конечную точку каждой кривой в момент $t=4$ с. Цвет и форма маркера сохраняются на гистограмме всех конечных положений.
+
+```{python}
+#| label: fig-particle-tracks
+#| fig-cap: 'Первые четыре из 8192 траекторий. Маркеры на линии t = 4 с и подписи в метрах показывают, где закончился каждый запуск.'
+#| fig-alt: 'Четыре частицы начинают в нуле. К четырём секундам две находятся справа от старта, две слева. Подписаны все четыре конечные координаты.'
+fig, ax = plt.subplots(figsize=(6.1, 3.65))
+track_styles = [(blue, "o"), (red, "s"), (green, "^"), (ink, "D")]
+ax.axhline(0, color="#a6b0b4", lw=0.9)
+ax.axvline(observation_time, color="#818a90", lw=1.0, ls=":")
+for track, (color, marker) in zip(tracks.T, track_styles):
+    ax.plot(particle_t, track, color=color, lw=1.7)
+    ax.plot(observation_time, track[-1], marker=marker, ms=6, color=color)
+    value_text = f"{track[-1]:+.2f}".replace(".", ",").replace("-", "−")
+    ax.annotate(value_text, (observation_time, track[-1]), xytext=(7, 0),
+                textcoords="offset points", va="center", color=color, fontsize=11)
+ax.set(xlabel="Время t, с", ylabel="Координата X, м",
+       xlim=(0, observation_time * 1.19), xticks=np.arange(5))
+plt.show()
+```
+
+Для синей траектории разберём первый шаг по числам. Если на этом шаге учесть только трение, скорость меняется с $0{,}994$ до $0{,}974$ м/с. Разность между фактически вычисленной новой скоростью и значением после трения — разыгранный тепловой толчок. При $\Delta t=0{,}02$ с коэффициент перед $\xi_n$ равен $0{,}20$ м/с, а в данном запуске $\xi_0\approx1{,}295$. Прибавляем $0{,}259$ м/с и получаем около $1{,}233$ м/с. Координата выросла на $v_0\Delta t\approx0{,}020$ м.
+
+```{python}
+#| label: fig-langevin-first-step
+#| fig-cap: 'Первый шаг синей траектории. Средняя точка учитывает только трение, последняя учитывает также случайный толчок за тот же интервал.'
+#| fig-alt: 'Скорость в начале 0,994 м/с. Трение уменьшает её на 0,020 м/с, тепловой толчок увеличивает на 0,259 м/с. Получается 1,233 м/с.'
+speed_after_drag = first_initial_speed * (1 - dt / tau)
+drag_change = speed_after_drag - first_initial_speed
+noise_change = first_updated_speed - speed_after_drag
+speeds = [first_initial_speed, speed_after_drag, first_updated_speed]
+
+fig, ax = plt.subplots(figsize=(6.1, 3.5))
+ax.plot([0, 1], speeds[:2], color=red, lw=2.5)
+ax.plot([1, 2], speeds[1:], color=green, lw=2.5)
+for j, speed in enumerate(speeds):
+    ax.plot(j, speed, "o", ms=8, color=blue if j != 1 else red)
+    ax.annotate(f"{speed:.3f}".replace(".", ","), (j, speed), xytext=(-8 if j == 1 else 0, 9),
+                textcoords="offset points", ha="center", color=ink, fontsize=12)
+ax.annotate(f"Трение  {drag_change:+.3f}".replace(".", ",").replace("-", "−"),
+            (0.50, (speeds[0] + speeds[1]) / 2), xytext=(0, -19),
+            textcoords="offset points", ha="center", color=red, fontsize=11)
+ax.annotate(f"Толчок  {noise_change:+.3f}".replace(".", ","),
+            (1.50, (speeds[1] + speeds[2]) / 2), xytext=(-8, 8),
+            textcoords="offset points", ha="right", color=green, fontsize=11)
+ax.set(xticks=[0, 1, 2], xticklabels=["В начале", "С учётом\nтрения", "В конце"],
+       ylabel="Скорость, м/с", xlim=(-0.28, 2.30), ylim=(0.89, 1.31))
+plt.show()
+```
+
+### Как из координат получить разброс ансамбля
+
+Индекс $i$ обозначает номер запуска. Для каждого $i$ берём смещение $X_i(t)-X_i(0)$ **в один и тот же момент** $t=4$ с. Все начальные координаты нулевые. Смещения влево и вправо имеют разные знаки, поэтому их среднее почти равно нулю даже для широкого облака. Возводим каждое смещение в квадрат, усредняем квадраты и извлекаем корень, чтобы получить метры
+
+$$\text{среднеквадратичное расстояние}=
+\sqrt{\frac{1}{M}\sum_{i=1}^{M}[X_i(t)-X_i(0)]^2},\qquad M=8192.$$
+
+Те же операции можно сначала проследить на четырёх выделенных траекториях. На их округлённых конечных координатах средний квадрат равен
+$\big[2{,}12^2+0{,}98^2+(-4{,}17)^2+(-3{,}64)^2\big]/4\approx9{,}0$ м². В таблице и на гистограмме использованы исходные значения до округления.
+
+```{python}
+#| label: ensemble-measurement
+rows = []
+for positions in (tracks[-1], x):
+    mean_square = np.mean(positions**2)
+    rows.append([len(positions), f"{positions.mean():+.3f}",
+                 f"{mean_square:.3f}", f"{np.sqrt(mean_square):.3f}"])
+show_table(["Повторений", "Средняя координата, м", "Средний квадрат, м²",
+            "Среднеквадратичное расстояние, м"], rows)
+```
+
+```{python}
+#| label: fig-ensemble-endpoints
+#| fig-cap: 'Каждый столбец считает частицы в полосе шириной 0,5 м через 4 с. Четыре маркера — те же конечные точки, что и на рисунке траекторий.'
+#| fig-alt: 'Гистограмма 8192 конечных координат почти симметрична около нуля. От нуля проведена стрелка длиной 2,47 м, равной среднеквадратичному расстоянию.'
+fig, ax = plt.subplots(figsize=(6.2, 3.75))
+bin_width = 0.5
+extent_bins = int(np.ceil(np.max(np.abs(x)) / bin_width))
+edges = np.arange(-extent_bins, extent_bins + 1) * bin_width
+counts, _, _ = ax.hist(x, bins=edges, color="#a9c5d6", edgecolor="white", linewidth=0.7)
+assert int(counts.sum()) == n_paths
+rms = np.sqrt(np.mean(x**2))
+height = counts.max()
+ax.axvline(0, color="#53646e", ls=":", lw=1.1)
+for position, (color, marker) in zip(tracks[-1], track_styles):
+    ax.plot(position, 0.035 * height, marker=marker, ms=7,
+            color=color, markeredgecolor="white", markeredgewidth=0.7)
+arrow_y = 1.09 * height
+ax.annotate("", xy=(rms, arrow_y), xytext=(0, arrow_y),
+            arrowprops=dict(arrowstyle="<->", color=ink, lw=1.8, shrinkA=0, shrinkB=0))
+ax.text(rms / 2, 1.12 * height, f"{rms:.2f} м".replace(".", ","),
+        ha="center", va="bottom", color=ink)
+ax.set(xlabel="Координата через 4 с, м", ylabel="Число частиц", ylim=(0, 1.27 * height))
+plt.show()
+```
+
+Для проверки расчёта воспользуемся точным ответом той же модели. У равновесной частицы корреляция скоростей с интервалом $a$ равна $(D/\tau)e^{-a/\tau}$. Смещение — интеграл скорости, поэтому его средний квадрат равен
+$2\int_0^t(t-a)(D/\tau)e^{-a/\tau}\,da=2D[t-\tau(1-e^{-t/\tau})]$.
+На малом времени это $(D/\tau)t^2$, когда движение ещё помнит начальную скорость. На большом времени получается закон $2Dt$ из случайного блуждания.
+
+```{python}
+#| label: ensemble-reference
+def msd_exact(t):
+    return 2 * D * (t + tau * np.expm1(-t / tau))
+
+
+exact_square = msd_exact(observation_time)
+standard_error = np.std(x**2, ddof=1) / np.sqrt(n_paths)
+assert abs(msd[-1] - exact_square) < 5 * standard_error
+print(f"Точное среднеквадратичное расстояние через {observation_time:g} с "
+      f"равно {np.sqrt(exact_square):.3f} м.")
+print(f"Стандартная ошибка выборочного среднего квадрата {standard_error:.3f} м².")
+```
+
+```{python}
+#| label: fig-particle-msd
+#| fig-cap: 'Проверка того же шага Эйлера–Маруямы. В каждый момент точки усредняют квадраты координат по тем же 8192 траекториям.'
+#| fig-alt: 'От нуля до четырёх секунд точки ансамбля близки к точной кривой среднего квадрата смещения. В конце получаем немногим более 6 м².'
+fig, ax = plt.subplots(figsize=(6.1, 3.6))
+ax.plot(particle_t, msd_exact(particle_t), color=ink, label="Точно")
+sample = np.linspace(0, steps, 21, dtype=int)
+ax.plot(particle_t[sample], msd[sample], "o", ms=4, color=blue,
+        markerfacecolor="white", label="Эйлер–Маруяма")
+ax.set(xlabel="Время t, с", ylabel="Средний квадрат смещения, м²",
+       xlim=(0, observation_time), ylim=(0, None))
+ax.legend()
+plt.show()
+```
+
+## Литература
+
+- Г. Стрэнг. Разностные схемы для уравнения теплопроводности и их множители усиления. [The Heat Equation and Convection-Diffusion, § 5.4](https://math.mit.edu/classes/18.086/2006/am54.pdf).
+- Автокорреляция равновесной скорости и переход к диффузии. [Langevin Theory of Brownian Motion](https://www.ge.infn.it/~zanghi/FS/LangeTEXT.pdf).
+- Д. Хайэм. Численные эксперименты со стохастическими уравнениями, сильная и слабая сходимость. [SIAM Review 43 (2001), 525–546](https://doi.org/10.1137/S0036144500378302).
+- Х. Лангтанген, С. Линге. Разностные схемы диффузии в одном и нескольких измерениях. [Finite difference methods for diffusion processes](https://hplgit.github.io/fdm-book/doc/pub/diffu/html/slides_diffu-reveal.html).
